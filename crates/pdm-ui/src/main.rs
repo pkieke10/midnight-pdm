@@ -485,6 +485,9 @@ impl eframe::App for PdmApp {
             let mut lock_clicked = false;
             let mut unlock_clicked = false;
             let mut hist_clicked = false;
+            let mut row_lock: Option<String> = None;
+            let mut row_unlock: Option<String> = None;
+            let mut row_hist: Option<String> = None;
             let mut restore_clicked: Option<u64> = None;
 
             egui::ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
@@ -520,10 +523,20 @@ impl eframe::App for PdmApp {
                         if resp.clicked() {
                             self.selected = Some(s.path.clone());
                         }
-                        if resp.secondary_clicked() {
-                            self.show_history_for = Some(s.path.clone());
-                            self.ipc.call(Request::GetVersionHistory { path: s.path.clone() });
-                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Lock").clicked() {
+                                row_lock = Some(s.path.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Unlock & Sync").clicked() {
+                                row_unlock = Some(s.path.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("History").clicked() {
+                                row_hist = Some(s.path.clone());
+                                ui.close_menu();
+                            }
+                        });
                         ui.end_row();
                     }
                 });
@@ -541,6 +554,11 @@ impl eframe::App for PdmApp {
                     if ui.button("History").clicked() && self.selected.is_some() {
                         hist_clicked = true;
                     }
+                });
+                ui.weak(if sel.is_empty() {
+                    "— select a file or right-click a row"
+                } else {
+                    ""
                 });
                 if !self.status_msg.is_empty() {
                     ui.separator();
@@ -561,6 +579,17 @@ impl eframe::App for PdmApp {
                     self.show_history_for = Some(p.clone());
                     self.ipc.call(Request::GetVersionHistory { path: p });
                 }
+            }
+            // per-row context menu actions
+            if let Some(p) = row_lock {
+                self.ipc.call(Request::LockFiles { paths: vec![p], ttl_secs: None });
+            }
+            if let Some(p) = row_unlock {
+                self.ipc.call(Request::UnlockFiles { paths: vec![p], commit_if_dirty: true });
+            }
+            if let Some(p) = row_hist {
+                self.show_history_for = Some(p.clone());
+                self.ipc.call(Request::GetVersionHistory { path: p });
             }
 
             // ---------- history popup ----------
