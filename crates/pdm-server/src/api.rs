@@ -921,6 +921,9 @@ async fn web_app_js() -> impl IntoResponse {
 async fn web_style_css() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/style.css"))
 }
+async fn web_logo_png() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/png")], include_bytes!("../../../assets/midnight-pdm-256.png"))
+}
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -928,6 +931,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui", get(web_index))
         .route("/ui/app.js", get(web_app_js))
         .route("/ui/style.css", get(web_style_css))
+        .route("/ui/logo.png", get(web_logo_png))
         .route("/api/v1/ping", get(ping))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/set_password", post(set_password))

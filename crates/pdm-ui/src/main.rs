@@ -871,7 +871,7 @@ mod tray {
 
     impl Tray {
         pub fn new() -> Option<Self> {
-            let png = include_bytes!("../../../assets/midnight-pdm.png");
+            let png = include_bytes!("../../../assets/midnight-pdm-64.png");
             let img = image::load_from_memory(png).ok()?.to_rgba8();
             let (w, h) = img.dimensions();
             let icon = Icon::from_rgba(img.into_raw(), w, h).ok()?;

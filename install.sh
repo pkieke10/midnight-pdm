@@ -31,10 +31,12 @@ for bin in pdm-daemon pdm-cli pdm-ui; do
 done
 say "Installed binaries to $BIN_DIR"
 
-# --- icon ------------------------------------------------------------------
-ICON_DIR="$PREFIX/share/icons/hicolor/scalable/apps"
-mkdir -p "$ICON_DIR"
-install -m 644 assets/midnight-pdm.svg "$ICON_DIR/midnight-pdm.svg"
+# --- icons -----------------------------------------------------------------
+ICON_SVG_DIR="$PREFIX/share/icons/hicolor/scalable/apps"
+ICON_PNG_DIR="$PREFIX/share/icons/hicolor/256x256/apps"
+mkdir -p "$ICON_SVG_DIR" "$ICON_PNG_DIR"
+install -m 644 assets/midnight-pdm.svg "$ICON_SVG_DIR/midnight-pdm.svg"
+install -m 644 assets/midnight-pdm-256.png "$ICON_PNG_DIR/midnight-pdm.png"
 
 # --- .desktop entry ---------------------------------------------------------
 APP_DIR="$PREFIX/share/applications"
