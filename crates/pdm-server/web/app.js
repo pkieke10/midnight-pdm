@@ -138,7 +138,7 @@ async function loadUsers() {
       tr.innerHTML = `<td>${esc(u.username)}</td><td>${esc(u.role)}</td><td></td>`;
       tb.appendChild(tr);
     }
-  } catch (err) { /* non-admin: hide panel */ $("#tab-users").classList.add("hidden"); }
+  } catch (err) { /* non-admin: hide panel */ document.querySelector('button.tab[data-tab="users"]').classList.add("hidden"); }
 }
 
 $("#create-user").addEventListener("submit", async (e) => {
@@ -227,7 +227,7 @@ function showMain() {
   $("#who").textContent = `${state.user.username} · ${state.user.role}`;
   $("#acct-user").textContent = state.user.username;
   $("#acct-role").textContent = state.user.role;
-  $("#tab-users").classList.toggle("hidden", state.user.role !== "admin");
+  document.querySelector('button.tab[data-tab="users"]').classList.toggle("hidden", state.user.role !== "admin");
   $("#create-vault").classList.toggle("hidden", state.user.role !== "admin");
   loadVaults();
 }
