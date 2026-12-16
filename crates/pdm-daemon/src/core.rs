@@ -37,6 +37,9 @@ impl Daemon {
             .with_context(|| format!("vault path {}", cfg.vault_path.display()))?;
         let db_path = state_dir.join("state.db");
         let state = StateDb::open(&db_path)?;
+        // Drop stale per-vault rows when the configured vault changes.
+        let marker = format!("{}|{}", cfg.vault_path.display(), cfg.vault_id);
+        state.reset_if_vault_changed(&marker)?;
         let cas = LocalCas::new(state_dir.join("cache").join("cas"));
         let client = ServerClient::new(&cfg.server_url, &cfg.token, &cfg.vault_id);
         let ignore = IgnoreMatcher::new(cfg.effective_ignore_patterns())?;

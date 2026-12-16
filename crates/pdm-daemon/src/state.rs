@@ -93,6 +93,37 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalFile> {
 const COLS: &str = "rel_path, synced_version, synced_manifest, local_hash, local_size, local_mtime_ns, sync_state, locked_by_user, locked_by_device, lock_expires_at, is_locked_by_me, last_error";
 
 impl StateDb {
+    // ---- vault-scoped tracking reset ----
+
+    pub fn vault_marker(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = 'vault_marker'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// If the configured vault changed, drop all per-vault tracking rows so
+    /// files from a previous vault don't linger in `pdm-cli files` / status.
+    /// Server-side locks/versions are unaffected; the initial scan re-syncs.
+    pub fn reset_if_vault_changed(&self, marker: &str) -> Result<()> {
+        if self.vault_marker()?.as_deref() == Some(marker) {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM local_files", [])?;
+        conn.execute("DELETE FROM pending_actions", [])?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('vault_marker', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![marker],
+        )?;
+        Ok(())
+    }
+
     pub fn open(path: &std::path::Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;

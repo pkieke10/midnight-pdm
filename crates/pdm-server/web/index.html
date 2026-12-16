@@ -28,6 +28,7 @@
       <h1>Midnight PDM</h1>
       <nav>
         <button class="tab active" data-tab="vaults">Vaults</button>
+        <button class="tab" data-tab="files">Files</button>
         <button class="tab" data-tab="users">Users</button>
         <button class="tab" data-tab="locks">Locks</button>
         <button class="tab" data-tab="account">Account</button>
@@ -49,6 +50,20 @@
       <p class="muted">Vaults live on the server — this is the source of truth. Each workstation picks a vault in its client setup (<code>pdm-cli setup --vault-id &lt;id&gt;</code> or the UI wizard) and maps it to a local folder.</p>
       <table id="vaults-table"><thead><tr><th>Name</th><th>Vault ID</th><th>Created</th><th></th></tr></thead><tbody></tbody></table>
       <div id="vault-detail" class="card hidden"></div>
+    </section>
+
+    <section id="tab-files" class="panel hidden">
+      <div class="row">
+        <h2>Vault files</h2>
+        <select id="files-vault"></select>
+        <label class="muted"><input type="checkbox" id="files-deleted"> show deleted</label>
+        <button id="files-refresh">Refresh</button>
+      </div>
+      <table id="files-table">
+        <thead><tr><th>Path</th><th>Version</th><th>Updated</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="muted small" id="files-count"></p>
     </section>
 
     <section id="tab-users" class="panel hidden">

@@ -69,6 +69,7 @@ document.querySelectorAll(".tab").forEach((b) =>
     $("#tab-" + b.dataset.tab).classList.remove("hidden");
     if (b.dataset.tab === "users") loadUsers();
     if (b.dataset.tab === "locks") loadLocks();
+    if (b.dataset.tab === "files") loadFiles();
   })
 );
 
@@ -90,10 +91,7 @@ async function loadVaults() {
   tb.querySelectorAll("button").forEach((b) =>
     b.addEventListener("click", () => showVaultSetup(b.dataset.id, b.dataset.name))
   );
-  // locks vault selector
-  const sel = $("#locks-vault");
-  sel.innerHTML = state.vaults
-    .map((v) => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join("");
+  populateVaultSelects();
   if (state.vaults.length) loadLocks();
 }
 
@@ -125,6 +123,46 @@ $("#create-vault").addEventListener("submit", async (e) => {
     loadVaults();
   } catch (err) { alert(err.message); }
 });
+
+// ---------- vault file browser ----------
+
+async function loadFiles() {
+  const vault = $("#files-vault").value;
+  if (!vault) { populateVaultSelects(); return; }
+  const inc = $("#files-deleted").checked ? "&include_deleted=true" : "";
+  try {
+    const files = await api(`/api/v1/files?vault_id=${encodeURIComponent(vault)}${inc}`);
+    const tb = $("#files-table tbody");
+    tb.innerHTML = "";
+    const sorted = [...files].sort((a, b) => a.rel_path.localeCompare(b.rel_path));
+    for (const f of sorted) {
+      const tr = document.createElement("tr");
+      const upd = f.updated_at ? new Date(f.updated_at * 1000).toLocaleString() : "—";
+      tr.innerHTML =
+        `<td class="mono">${esc(f.rel_path)}</td>` +
+        `<td>v${f.latest_version}</td>` +
+        `<td class="muted">${upd}</td>` +
+        `<td>${f.is_deleted ? '<span class="error">deleted</span>' : '<span class="muted">active</span>'}</td>`;
+      tb.appendChild(tr);
+    }
+    $("#files-count").textContent = `${files.length} file${files.length === 1 ? "" : "s"}`;
+  } catch (err) {
+    $("#files-count").textContent = err.message;
+  }
+}
+
+function populateVaultSelects() {
+  for (const id of ["#locks-vault", "#files-vault"]) {
+    const sel = $(id);
+    const cur = sel.value;
+    sel.innerHTML = state.vaults
+      .map((v) => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join("");
+    if (cur) sel.value = cur;
+  }
+}
+$("#files-refresh").addEventListener("click", loadFiles);
+$("#files-deleted").addEventListener("change", loadFiles);
+$("#files-vault").addEventListener("change", loadFiles);
 
 // ---------- users (admin) ----------
 
