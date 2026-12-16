@@ -41,12 +41,24 @@ async fn main() -> Result<()> {
             tracing::warn!("no users exist; generated admin token (save it!): {t}");
             t
         });
+        let admin_id = uuid::Uuid::new_v4().to_string();
         db.create_user(
-            &uuid::Uuid::new_v4().to_string(),
+            &admin_id,
             "admin",
             &api::token_hash(&admin_token),
             "admin",
+            None,
         )?;
+        // Optional: give the bootstrap admin a web-UI password.
+        if let Ok(pw) = std::env::var("PDM_ADMIN_PASSWORD") {
+            if pw.len() >= 8 {
+                let hash = api::hash_password(&pw).map_err(|e| anyhow::anyhow!("{e}"))?;
+                db.set_password_hash("admin", &hash)?;
+                tracing::info!("admin password set from PDM_ADMIN_PASSWORD");
+            } else {
+                tracing::warn!("PDM_ADMIN_PASSWORD ignored (min 8 chars)");
+            }
+        }
         tracing::info!("created default admin user 'admin'");
     }
 

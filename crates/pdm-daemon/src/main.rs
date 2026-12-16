@@ -38,7 +38,7 @@ async fn main() -> Result<()> {
         // Still serve IPC so the UI can query status / run wizard.
     }
 
-    let daemon = Arc::new(Daemon::new(cfg.clone(), &state_dir)?);
+    let daemon = Arc::new(Daemon::new(cfg.clone(), &state_dir, config_path.clone())?);
 
     // IPC server (blocking thread -> tokio handle bridge)
     let handle = tokio::runtime::Handle::current();

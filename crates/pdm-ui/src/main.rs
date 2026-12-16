@@ -423,7 +423,9 @@ impl eframe::App for PdmApp {
                             if let Err(e) = save_cfg(&self.cfg) {
                                 self.status_msg = format!("save failed: {e}");
                             } else {
-                                self.status_msg = "configuration saved — restart pdm-daemon to apply".into();
+                                // Ask the daemon to respawn with the new config.
+                                self.ipc.call(Request::ReloadConfig);
+                                self.status_msg = "configuration saved — daemon restarting".into();
                                 self.show_wizard = false;
                             }
                         }

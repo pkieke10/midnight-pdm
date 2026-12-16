@@ -9,8 +9,17 @@ CREATE TABLE IF NOT EXISTS users (
     id              TEXT PRIMARY KEY,
     username        TEXT NOT NULL UNIQUE,
     token_hash      TEXT NOT NULL,
+    password_hash   TEXT,
     role            TEXT NOT NULL DEFAULT 'member',
     created_at      BIGINT NOT NULL
+);
+
+-- Web-UI login sessions: short-lived bearer tokens issued after password auth.
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash      TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL REFERENCES users(id),
+    created_at      BIGINT NOT NULL,
+    expires_at      BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS vaults (
@@ -176,6 +185,14 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        // Migration: add password_hash to pre-existing users tables.
+        let has_pw: bool = conn
+            .prepare("PRAGMA table_info(users)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .any(|c| c.map(|n| n == "password_hash").unwrap_or(false));
+        if !has_pw {
+            conn.execute_batch("ALTER TABLE users ADD COLUMN password_hash TEXT;")?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -183,13 +200,68 @@ impl Db {
 
     // ---- users ----
 
-    pub fn create_user(&self, id: &str, username: &str, token_hash: &str, role: &str) -> Result<()> {
+    pub fn create_user(
+        &self,
+        id: &str,
+        username: &str,
+        token_hash: &str,
+        role: &str,
+        password_hash: Option<&str>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO users (id, username, token_hash, role, created_at) VALUES (?1,?2,?3,?4,?5)",
-            params![id, username, token_hash, role, now()],
+            "INSERT INTO users (id, username, token_hash, password_hash, role, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![id, username, token_hash, password_hash, role, now()],
         )?;
         Ok(())
+    }
+
+    pub fn password_hash_for(&self, username: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT password_hash FROM users WHERE username = ?1",
+            params![username],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|o| o.flatten())
+        .map_err(Into::into)
+    }
+
+    pub fn set_password_hash(&self, username: &str, hash: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE users SET password_hash = ?2 WHERE username = ?1",
+            params![username, hash],
+        )?;
+        Ok(())
+    }
+
+    // ---- sessions (web UI password login) ----
+
+    pub fn create_session(&self, token_hash: &str, user_id: &str, ttl_secs: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = now();
+        conn.execute(
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?1,?2,?3,?4)",
+            params![token_hash, user_id, now, now + ttl_secs],
+        )?;
+        // opportunistic cleanup of expired sessions
+        conn.execute("DELETE FROM sessions WHERE expires_at < ?1", params![now])?;
+        Ok(())
+    }
+
+    /// Resolve a session token to its user; expired sessions are rejected.
+    pub fn user_by_session(&self, token_hash: &str) -> Result<Option<User>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = ?1 AND s.expires_at > ?2",
+            params![token_hash, now()],
+            |r| Ok(User { id: r.get(0)?, username: r.get(1)?, role: r.get(2)? }),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn user_by_token(&self, token_hash: &str) -> Result<Option<User>> {

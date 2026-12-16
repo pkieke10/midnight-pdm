@@ -68,6 +68,8 @@ enum Cmd {
     History { path: String },
     /// Restore a specific version into the vault
     Restore { path: String, version: u64 },
+    /// Reload client.toml and restart the daemon
+    Reload,
     /// Print the IPC socket path
     Socket,
 }
@@ -92,6 +94,13 @@ async fn main() -> Result<()> {
 
     if let Cmd::Socket = cli.cmd {
         println!("{}", pdm_ipc::socket_display());
+        return Ok(());
+    }
+
+    if let Cmd::Reload = cli.cmd {
+        if let Response::OperationResult(r) = req(Request::ReloadConfig)? {
+            println!("{}", if r.ok { r.message } else { format!("failed: {}", r.message) });
+        }
         return Ok(());
     }
 
@@ -155,7 +164,7 @@ async fn main() -> Result<()> {
                 println!("{}: {}", if r.ok { "ok" } else { "failed" }, r.message);
             }
         }
-        Cmd::Setup { .. } | Cmd::Socket => unreachable!(),
+        Cmd::Setup { .. } | Cmd::Socket | Cmd::Reload => unreachable!(),
     }
     Ok(())
 }

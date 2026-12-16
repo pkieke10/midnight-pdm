@@ -6,7 +6,7 @@ use axum::{
     extract::{Path as AxPath, Query, State},
     http::{header, StatusCode},
     response::sse::{Event, KeepAlive, Sse},
-    response::IntoResponse,
+    response::{Html, IntoResponse},
     routing::{get, post, put},
     Json, Router,
 };
@@ -55,11 +55,16 @@ impl axum::extract::FromRequestParts<AppState> for AuthUser {
             .strip_prefix("Bearer ")
             .ok_or((StatusCode::UNAUTHORIZED, "expected Bearer token".into()))?;
         let hash = token_hash(token);
-        let user = state
-            .db
-            .user_by_token(&hash)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .ok_or((StatusCode::UNAUTHORIZED, "invalid token".into()))?;
+        // API tokens first, then web-UI session tokens.
+        let user = match state.db.user_by_token(&hash).map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        })? {
+            Some(u) => Some(u),
+            None => state.db.user_by_session(&hash).map_err(|e| {
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            })?,
+        };
+        let user = user.ok_or((StatusCode::UNAUTHORIZED, "invalid token".into()))?;
         Ok(AuthUser(user))
     }
 }
@@ -95,7 +100,12 @@ fn notify(state: &AppState, vault_id: &str) {
 #[derive(Deserialize)]
 pub struct LoginReq {
     pub username: String,
-    pub token: String,
+    /// API token (daemon/CLI auth).
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Password (web UI auth; issues a session token).
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -103,6 +113,31 @@ pub struct LoginResp {
     pub user_id: String,
     pub username: String,
     pub role: String,
+    /// Session bearer token — present only for password logins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// Sessions last 30 days; clients can re-login anytime.
+const SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
+
+pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
+    use argon2::password_hash::rand_core::OsRng;
+    use argon2::{Argon2, PasswordHasher};
+    let salt = argon2::password_hash::SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+}
+
+fn verify_password(hash: &str, password: &str) -> bool {
+    use argon2::{Argon2, PasswordHash, PasswordVerifier};
+    let Ok(parsed) = PasswordHash::new(hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
 }
 
 #[derive(Deserialize)]
@@ -121,6 +156,10 @@ pub struct CreateUserReq {
     pub username: String,
     #[serde(default = "default_role")]
     pub role: String,
+    /// Optional password for web-UI login. If omitted the user can only
+    /// authenticate with their API token until a password is set.
+    #[serde(default)]
+    pub password: Option<String>,
 }
 fn default_role() -> String {
     "member".into()
@@ -162,6 +201,14 @@ pub struct CommitManifestReq {
 pub struct CommitManifestResp {
     pub version: i64,
     pub manifest_hash: String,
+}
+
+#[derive(Deserialize)]
+pub struct SetPasswordReq {
+    pub password: String,
+    /// Admins may set another user's password; regular users set their own.
+    #[serde(default)]
+    pub username: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -275,20 +322,74 @@ pub async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginReq>,
 ) -> Result<Json<LoginResp>, (StatusCode, String)> {
-    let hash = token_hash(&req.token);
+    // Token auth (daemon/CLI)
+    if let Some(token) = req.token.as_deref() {
+        let hash = token_hash(token);
+        let user = state
+            .db
+            .user_by_token(&hash)
+            .map_err(err)?
+            .ok_or((StatusCode::UNAUTHORIZED, "invalid credentials".into()))?;
+        if user.username != req.username {
+            return Err((StatusCode::UNAUTHORIZED, "username/token mismatch".into()));
+        }
+        return Ok(Json(LoginResp {
+            user_id: user.id,
+            username: user.username,
+            role: user.role,
+            token: None,
+        }));
+    }
+
+    // Password auth (web UI) -> session token
+    let password = req
+        .password
+        .ok_or((StatusCode::BAD_REQUEST, "token or password required".into()))?;
     let user = state
         .db
-        .user_by_token(&hash)
+        .user_by_name(&req.username)
         .map_err(err)?
         .ok_or((StatusCode::UNAUTHORIZED, "invalid credentials".into()))?;
-    if user.username != req.username {
-        return Err((StatusCode::UNAUTHORIZED, "username/token mismatch".into()));
+    let stored = state
+        .db
+        .password_hash_for(&req.username)
+        .map_err(err)?
+        .ok_or((StatusCode::UNAUTHORIZED, "no password set for this user".into()))?;
+    if !verify_password(&stored, &password) {
+        return Err((StatusCode::UNAUTHORIZED, "invalid credentials".into()));
     }
+    let session_token = uuid::Uuid::new_v4().to_string()
+        + &uuid::Uuid::new_v4().to_string();
+    state
+        .db
+        .create_session(&token_hash(&session_token), &user.id, SESSION_TTL_SECS)
+        .map_err(err)?;
     Ok(Json(LoginResp {
         user_id: user.id,
         username: user.username,
         role: user.role,
+        token: Some(session_token),
     }))
+}
+
+/// Set (or change) the caller's password. Admins may pass `username` to set
+/// another user's password.
+pub async fn set_password(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<SetPasswordReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if req.password.len() < 8 {
+        return Err((StatusCode::BAD_REQUEST, "password must be at least 8 characters".into()));
+    }
+    let target = req.username.clone().unwrap_or_else(|| auth.0.username.clone());
+    if target != auth.0.username && !is_admin(&auth.0) {
+        return Err((StatusCode::FORBIDDEN, "admin only".into()));
+    }
+    let hash = hash_password(&req.password)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.db.set_password_hash(&target, &hash).map_err(err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 pub async fn list_vaults(
@@ -331,12 +432,21 @@ pub async fn create_user(
     if !["admin", "member", "readonly"].contains(&req.role.as_str()) {
         return Err((StatusCode::BAD_REQUEST, "invalid role".into()));
     }
+    let pw_hash = match req.password.as_deref() {
+        Some(p) if p.len() >= 8 => Some(
+            hash_password(p).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        ),
+        Some(_) => {
+            return Err((StatusCode::BAD_REQUEST, "password must be at least 8 characters".into()));
+        }
+        None => None,
+    };
     let token = uuid::Uuid::new_v4().to_string()
         + &uuid::Uuid::new_v4().to_string();
     let id = uuid::Uuid::new_v4().to_string();
     state
         .db
-        .create_user(&id, &req.username, &token_hash(&token), &req.role)
+        .create_user(&id, &req.username, &token_hash(&token), &req.role, pw_hash.as_deref())
         .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
     Ok(Json(CreatedUserDto {
         id,
@@ -769,10 +879,27 @@ pub async fn force_unlock(
     Ok(Json(serde_json::json!({ "released": existed })))
 }
 
+// ---------- embedded web UI ----------
+
+async fn web_index() -> Html<&'static str> {
+    Html(include_str!("../web/index.html"))
+}
+async fn web_app_js() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/app.js"))
+}
+async fn web_style_css() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../web/style.css"))
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(web_index))
+        .route("/ui", get(web_index))
+        .route("/ui/app.js", get(web_app_js))
+        .route("/ui/style.css", get(web_style_css))
         .route("/api/v1/ping", get(ping))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/set_password", post(set_password))
         .route("/api/v1/vaults", get(list_vaults).post(create_vault))
         .route("/api/v1/admin/users", get(list_users).post(create_user))
         .route("/api/v1/chunks/missing", post(missing_chunks))

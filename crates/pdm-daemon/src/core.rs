@@ -19,6 +19,8 @@ use crate::state::{now, LocalFile, StateDb};
 
 pub struct Daemon {
     pub cfg: ClientConfig,
+    /// Path to client.toml — used when respawning after a config reload.
+    pub config_path: PathBuf,
     pub state: StateDb,
     pub cas: LocalCas,
     pub client: ServerClient,
@@ -30,7 +32,7 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    pub fn new(cfg: ClientConfig, state_dir: &Path) -> Result<Self> {
+    pub fn new(cfg: ClientConfig, state_dir: &Path, config_path: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&cfg.vault_path)
             .with_context(|| format!("vault path {}", cfg.vault_path.display()))?;
         let db_path = state_dir.join("state.db");
@@ -40,6 +42,7 @@ impl Daemon {
         let ignore = IgnoreMatcher::new(cfg.effective_ignore_patterns())?;
         Ok(Self {
             cfg,
+            config_path,
             state,
             cas,
             client,
@@ -714,6 +717,34 @@ impl Daemon {
                 device_id: Some(self.cfg.device_id.clone()),
                 pending_actions: self.state.pending_count().unwrap_or(0) as usize,
             }),
+            Request::ReloadConfig => {
+                // Respawn ourselves so the new client.toml is picked up.
+                // Detached child binds the same IPC socket after we exit.
+                match std::env::current_exe() {
+                    Ok(exe) => {
+                        let cfg = self.config_path.clone();
+                        let spawned = std::process::Command::new(exe)
+                            .arg("--config")
+                            .arg(&cfg)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                        match spawned {
+                            Ok(_) => {
+                                tracing::info!("config reload requested; respawning daemon");
+                                tokio::spawn(async {
+                                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                                    std::process::exit(0);
+                                });
+                                Response::OperationResult(OperationResult::ok("daemon restarting with new config"))
+                            }
+                            Err(e) => Response::OperationResult(OperationResult::err(format!("respawn failed: {e}"))),
+                        }
+                    }
+                    Err(e) => Response::OperationResult(OperationResult::err(format!("cannot locate exe: {e}"))),
+                }
+            }
             Request::Shutdown => Response::Ack,
         }
     }

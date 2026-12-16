@@ -44,7 +44,8 @@ pdm-cli setup \
   --auto-lock-exts .sldprt,.sldasm,.slddrw,.step,.stp
 ```
 
-This writes `client.toml`:
+This writes `client.toml` (or use the **Setup** button in `pdm-ui` — saving
+there automatically restarts `pdm-daemon` so new settings apply immediately):
 
 | OS | Path |
 |---|---|

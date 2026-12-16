@@ -90,10 +90,24 @@ Never synced: `~$*` (SolidWorks temp locks), `*.tmp`, `*.swp`, `*.bak`,
 
 ## Server administration
 
+**Web UI:** open `http://<server>:8443/` — sign in with username+password (or
+API token) to manage vaults, users, locks, and your password. Vaults created
+there are the source of truth; clients reference them by vault ID.
+
 ```bash
 # list users / vaults / locks (admin token)
 curl -H "Authorization: Bearer <admin-token>" http://server:8443/api/v1/admin/users
 curl -H "Authorization: Bearer <admin-token>" "http://server:8443/api/v1/locks?vault_id=main"
+
+# password login (web UI) — returns a 30-day session token
+curl -X POST http://server:8443/api/v1/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username":"alice","password":"her-password"}'
+
+# set/change your own password (any authenticated user)
+curl -X POST http://server:8443/api/v1/auth/set_password \
+  -H "Authorization: Bearer <token>" -H 'content-type: application/json' \
+  -d '{"password":"new-password-8+"}'
 
 # change feed (what changed since seq N)
 curl -H "Authorization: Bearer <token>" "http://server:8443/api/v1/changes?vault_id=main&since_seq=0"

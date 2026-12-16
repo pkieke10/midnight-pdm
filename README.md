@@ -56,8 +56,37 @@ Create extra users (admin token required):
 ```bash
 curl -X POST http://127.0.0.1:8443/api/v1/admin/users \
   -H "Authorization: Bearer <admin-token>" -H 'content-type: application/json' \
-  -d '{"username":"alice","role":"member"}'   # returns the user token once
+  -d '{"username":"alice","role":"member","password":"alice-password"}'
+# returns { "token": "..." } once — the API token for daemon/CLI setup
 ```
+
+### Web admin UI
+
+Open **`http://<server>:8443/`** in a browser — a built-in admin panel lets you:
+
+- **Sign in** with username + password (or an API token).
+- **Vaults**: list every vault on the server (the source of truth), create new
+  ones, and copy the vault ID + a ready-made client config snippet.
+- **Users** (admin): create users with username/password/role; the API token
+  is shown once at creation.
+- **Locks**: view active locks per vault and force-unlock (admin).
+- **Account**: set or change your password (min 8 chars, argon2-hashed).
+
+Password logins issue 30-day session tokens; daemon/CLI keep using the
+per-user API token. Set the bootstrap admin password at first run with
+`PDM_ADMIN_PASSWORD`, or any user can set theirs via `POST /api/v1/auth/set_password`.
+
+### Sharing a vault with your team
+
+1. Admin creates the vault (web UI or `POST /api/v1/vaults`) — e.g. `engineering`.
+2. Admin creates each member (web UI Users tab, or the curl above) and hands
+   them their **API token** (shown once) — or they set a password and use the
+   web UI.
+3. Each member runs `pdm-cli setup --server https://pdm.internal:8443
+   --token <their-token> --username <name> --vault /path/to/local/folder
+   --vault-id engineering` (the vault ID is shown in the web UI vault list).
+4. `pdm-daemon` syncs that local folder to the shared server-side vault.
+   Locks, versions, and conflict handling are identical for everyone.
 
 ## How sync works
 

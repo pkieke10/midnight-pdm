@@ -140,6 +140,10 @@ localhost.)
 
 ```powershell
 curl http://127.0.0.1:8443/api/v1/ping
+
+# Web admin UI (vaults, users, locks, passwords):
+#   http://<server>:8443/
+```
 curl -X POST http://127.0.0.1:8443/api/v1/auth/login `
   -H "content-type: application/json" `
   -d '{\"username\":\"admin\",\"token\":\"<admin-token>\"}'

@@ -99,6 +99,12 @@ If you don't set it, the server generates a random token and prints it to the
 journal (`journalctl -u pdm-server`) — copy it immediately; it is shown only
 once at creation.
 
+To also give the bootstrap admin a **web-UI password** on first run, add:
+
+```
+Environment=PDM_ADMIN_PASSWORD=<password-min-8-chars>
+```
+
 ## 7. (Recommended) TLS via reverse proxy
 
 Example Caddyfile:
@@ -133,6 +139,10 @@ and expects `/etc/pdm/server.toml` and `/usr/local/bin/pdm-server`.
 ```bash
 curl http://127.0.0.1:8443/api/v1/ping
 # -> midnight-pdm ok
+
+# Web admin UI (vaults, users, locks, passwords):
+#   http://<server>:8443/
+```
 
 curl -X POST http://127.0.0.1:8443/api/v1/auth/login \
   -H 'content-type: application/json' \

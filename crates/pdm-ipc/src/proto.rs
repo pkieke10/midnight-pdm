@@ -111,6 +111,8 @@ pub enum Request {
     GetVersionHistory { path: String },
     RestoreVersion { path: String, version: u64 },
     GetDaemonStatus,
+    /// Reload client.toml and restart the daemon process (applies new settings).
+    ReloadConfig,
     /// Ask daemon to shut down gracefully.
     Shutdown,
 }
