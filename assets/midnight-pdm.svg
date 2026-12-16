@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Midnight PDM icon: moon over a vault/database glyph -->
+  <rect width="64" height="64" rx="14" fill="#0d1117"/>
+  <path d="M42 10a22 22 0 1 0 12 38A24 24 0 0 1 42 10z" fill="#f0c75e"/>
+  <g fill="#58a6ff">
+    <ellipse cx="32" cy="44" rx="16" ry="5"/>
+    <path d="M16 40c0-4 7-7 16-7s16 3 16 7v4H16z"/>
+  </g>
+  <rect x="24" y="36" width="16" height="4" rx="2" fill="#0d1117"/>
+  <circle cx="32" cy="33" r="2.5" fill="#0d1117"/>
+</svg>

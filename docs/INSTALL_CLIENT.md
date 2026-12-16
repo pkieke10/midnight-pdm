@@ -4,7 +4,19 @@ Each workstation needs three things: `pdm-daemon` (background agent),
 optionally `pdm-cli` / `pdm-ui` / Dolphin plugin. All talk to the server over
 HTTPS/HTTP and to each other over a local socket.
 
-## Build the binaries
+## Build & install the binaries
+
+Easiest — the installer script builds release binaries, installs them to
+`~/.local/bin` (on your PATH), and registers **Midnight PDM** in your
+application menu (launches `pdm-ui`, whose setup wizard runs on first start):
+
+```bash
+./install.sh                    # user install, no sudo
+PREFIX=/usr/local ./install.sh  # system-wide
+SKIP_BUILD=1 ./install.sh       # reinstall without rebuilding
+```
+
+Or build manually:
 
 ```bash
 cargo build --release -p pdm-daemon -p pdm-cli -p pdm-ui
