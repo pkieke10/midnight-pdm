@@ -29,9 +29,9 @@ Explorer/Dolphin/pdm-ui ──IPC──> pdm-daemon ──HTTPS──> pdm-serve
 ## Quick start (Linux)
 
 ```bash
-# 1. Server
+# 1. Server (dev config keeps data in ./pdm-data)
 cargo build --release -p pdm-server
-PDM_ADMIN_TOKEN=secret ./target/release/pdm-server --config deploy/server.toml
+PDM_ADMIN_TOKEN=secret ./target/release/pdm-server --config deploy/server.dev.toml
 
 # 2. Client setup
 cargo build --release -p pdm-daemon -p pdm-cli -p pdm-ui

@@ -1,0 +1,25 @@
+# Midnight PDM server — local development config
+# Everything stays inside ./pdm-data relative to wherever you launch from.
+
+[server]
+bind_addr = "127.0.0.1:8443"
+data_dir = "./pdm-data"
+
+[database]
+driver = "sqlite"
+sqlite_path = "./pdm-data/pdm.db"
+
+[storage]
+backend = "local"
+local_blobs_dir = "./pdm-data/blobs"
+
+[locks]
+default_lease_ttl_secs = 7200
+heartbeat_interval_secs = 60
+allow_admin_force_unlock = true
+
+[backup]
+enabled = false
+interval_minutes = 60
+destination_dir = "./pdm-backups"
+retain_snapshots = 24
