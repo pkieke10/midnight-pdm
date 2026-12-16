@@ -32,7 +32,15 @@ jobs:
       - name: Build installer
         run: |
           $ver = "${{ github.ref_name }}" -replace '^v',''
-          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=$ver deploy\installer.nsi
+          Push-Location deploy
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=$ver installer.nsi
+          Pop-Location
+          # NSIS may write OutFile relative to the script dir — collect it.
+          $exe = Get-ChildItem -Recurse -Filter "MidnightPDM-Setup-*.exe" |
+                 Where-Object { $_.FullName -notlike "*\binaries\*" } |
+                 Select-Object -First 1
+          if (-not $exe) { throw "installer exe not found after makensis" }
+          Copy-Item $exe.FullName .
       - name: Package portable zip
         run: |
           Compress-Archive -Path deploy\binaries\* -DestinationPath midnight-pdm-windows-x64.zip
