@@ -15,7 +15,7 @@ class PdmFileItemAction : public KAbstractFileItemActionPlugin
 {
     Q_OBJECT
 public:
-    explicit PdmFileItemAction(QObject *parent, const KPluginMetaData &metaData, const QVariantList &args);
+    explicit PdmFileItemAction(QObject *parent);
     ~PdmFileItemAction() override;
 
     QList<QAction *> actions(const KFileItemListProperties &fileItemInfos, QWidget *parentWidget) override;

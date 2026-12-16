@@ -21,11 +21,9 @@
 #include <KLocalizedString>
 #include <KPluginFactory>
 
-PdmFileItemAction::PdmFileItemAction(QObject *parent, const KPluginMetaData &metaData, const QVariantList &args)
+PdmFileItemAction::PdmFileItemAction(QObject *parent)
     : KAbstractFileItemActionPlugin(parent)
 {
-    Q_UNUSED(metaData)
-    Q_UNUSED(args)
 }
 
 PdmFileItemAction::~PdmFileItemAction() = default;
