@@ -102,17 +102,23 @@ pub fn spawn_ipc_server(daemon: Arc<Daemon>, handle: tokio::runtime::Handle) {
         return;
     }
 
-    // Watchdog: if the socket path vanishes, re-bind so clients can connect.
-    let rebound = Arc::new(AtomicBool::new(false));
-    let daemon_w = daemon.clone();
-    let handle_w = handle.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        let path = transport::socket_path();
-        if !path.exists() && !rebound.swap(true, Ordering::SeqCst) {
-            tracing::warn!("ipc socket missing; re-binding");
-            bind_and_serve(daemon_w.clone(), handle_w.clone());
-            rebound.store(false, Ordering::SeqCst);
-        }
-    });
+    // Watchdog (unix only): if the socket path vanishes, re-bind so clients
+    // can connect. Named pipes on Windows can't be unlinked this way.
+    #[cfg(unix)]
+    {
+        let rebound = Arc::new(AtomicBool::new(false));
+        let daemon_w = daemon.clone();
+        let handle_w = handle.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let path = transport::socket_path();
+            if !path.exists() && !rebound.swap(true, Ordering::SeqCst) {
+                tracing::warn!("ipc socket missing; re-binding");
+                bind_and_serve(daemon_w.clone(), handle_w.clone());
+                rebound.store(false, Ordering::SeqCst);
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = (daemon, handle);
 }
