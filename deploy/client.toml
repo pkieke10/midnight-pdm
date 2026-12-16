@@ -1,0 +1,28 @@
+# Midnight PDM client configuration
+# Linux:   ~/.config/pdm/client.toml
+# Windows: %APPDATA%\pdm\client.toml
+
+server_url = "https://pdm.internal.lan:8443"
+token = "PASTE-YOUR-USER-TOKEN-HERE"
+username = "jdoe"
+# Auto-generated if empty (hostname-based)
+# device_id = ""
+
+# Absolute path to the folder users browse/edit (the "vault")
+vault_path = "/home/jdoe/CAD_Vault"
+vault_id = "main"
+
+debounce_ms = 1000
+sync_interval_secs = 15
+lock_ttl_secs = 7200
+
+# Extra ignore globs (defaults already cover ~$*, *.tmp, .git/, etc.)
+ignore_patterns = []
+
+# File extensions that auto-acquire a lock when edited locally
+auto_lock_extensions = [".sldprt", ".sldasm", ".slddrw", ".step", ".stp"]
+
+# [chunker]
+# min_bytes = 262144
+# avg_bytes = 1048576
+# max_bytes = 4194304

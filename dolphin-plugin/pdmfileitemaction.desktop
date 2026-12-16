@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Service
+Name=Midnight PDM
+Comment=File locking and sync via Midnight PDM daemon
+X-KDE-ServiceTypes=KFileItemAction/Plugin
+X-KDE-Library=pdm_dolphin_plugin

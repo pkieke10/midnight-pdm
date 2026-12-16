@@ -1,0 +1,18 @@
+[package]
+name = "pdm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Midnight PDM core: models, chunking, hashing, CAS, manifests"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+zstd.workspace = true
+fastcdc.workspace = true
+globset.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

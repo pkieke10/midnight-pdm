@@ -1,0 +1,32 @@
+# Midnight PDM server configuration
+# Copy to /etc/pdm/server.toml (or pass --config)
+
+[server]
+bind_addr = "0.0.0.0:8443"
+data_dir = "/var/lib/pdm-server"
+# Optional: terminate TLS at Caddy/Nginx/Traefik instead of in-process
+tls_cert_path = ""
+tls_key_path = ""
+
+[database]
+driver = "sqlite"
+sqlite_path = "/var/lib/pdm-server/pdm.db"
+# postgres_url = "postgres://pdm:password@postgres:5432/pdm"   # future
+
+[storage]
+backend = "local"
+local_blobs_dir = "/var/lib/pdm-server/blobs"
+# [storage.s3]  # future
+# endpoint = "http://minio:9000"
+# bucket = "pdm-blobs"
+
+[locks]
+default_lease_ttl_secs = 7200
+heartbeat_interval_secs = 60
+allow_admin_force_unlock = true
+
+[backup]
+enabled = true
+interval_minutes = 60
+destination_dir = "/mnt/backups/pdm"
+retain_snapshots = 168

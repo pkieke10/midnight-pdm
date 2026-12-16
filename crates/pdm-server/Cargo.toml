@@ -1,0 +1,24 @@
+[package]
+name = "pdm-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Midnight PDM self-hosted server: REST API, locks, blobs, SQLite"
+
+[dependencies]
+pdm-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+axum = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+blake3.workspace = true
+zstd.workspace = true
+uuid.workspace = true
+toml = "0.8"
+futures = "0.3"
+async-stream = "0.3"

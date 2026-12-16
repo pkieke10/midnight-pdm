@@ -1,0 +1,15 @@
+# Midnight PDM daemon — systemd user unit (Linux)
+# Install: cp pdm-daemon.service ~/.config/systemd/user/ && systemctl --user enable --now pdm-daemon
+[Unit]
+Description=Midnight PDM daemon (file sync & locking)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pdm-daemon
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info,pdm_daemon=debug
+
+[Install]
+WantedBy=default.target

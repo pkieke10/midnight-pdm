@@ -1,0 +1,713 @@
+//! SQLite metadata store (spec §6.1). WAL mode, single-writer Mutex.
+
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::sync::Mutex;
+
+pub const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS users (
+    id              TEXT PRIMARY KEY,
+    username        TEXT NOT NULL UNIQUE,
+    token_hash      TEXT NOT NULL,
+    role            TEXT NOT NULL DEFAULT 'member',
+    created_at      BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vaults (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL UNIQUE,
+    created_at      BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    vault_id            TEXT NOT NULL REFERENCES vaults(id),
+    rel_path            TEXT NOT NULL,
+    latest_version      BIGINT NOT NULL DEFAULT 0,
+    latest_manifest     TEXT,
+    is_deleted          INTEGER NOT NULL DEFAULT 0,
+    updated_at          BIGINT NOT NULL,
+    PRIMARY KEY (vault_id, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS file_versions (
+    vault_id            TEXT NOT NULL,
+    rel_path            TEXT NOT NULL,
+    version             BIGINT NOT NULL,
+    manifest_hash       TEXT NOT NULL,
+    file_size           BIGINT NOT NULL,
+    file_hash           TEXT NOT NULL,
+    author_user_id      TEXT NOT NULL,
+    device_id           TEXT NOT NULL,
+    comment             TEXT NOT NULL DEFAULT '',
+    created_at          BIGINT NOT NULL,
+    PRIMARY KEY (vault_id, rel_path, version),
+    FOREIGN KEY (vault_id, rel_path) REFERENCES files(vault_id, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS locks (
+    vault_id            TEXT NOT NULL,
+    rel_path            TEXT NOT NULL,
+    owner_user_id       TEXT NOT NULL,
+    owner_username      TEXT NOT NULL,
+    owner_device_id     TEXT NOT NULL,
+    acquired_at         BIGINT NOT NULL,
+    heartbeat_at        BIGINT NOT NULL,
+    expires_at          BIGINT NOT NULL,
+    PRIMARY KEY (vault_id, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_hash          TEXT PRIMARY KEY,
+    raw_size            INTEGER NOT NULL,
+    stored_size         INTEGER NOT NULL,
+    codec               TEXT NOT NULL,
+    storage_key         TEXT NOT NULL,
+    created_at          BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS change_log (
+    seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    vault_id            TEXT NOT NULL,
+    rel_path            TEXT NOT NULL,
+    event_type          TEXT NOT NULL,
+    payload_json        TEXT NOT NULL,
+    created_at          BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_change_log_vault_seq ON change_log(vault_id, seq);
+CREATE INDEX IF NOT EXISTS idx_files_vault ON files(vault_id, is_deleted);
+"#;
+
+#[derive(Debug, Clone)]
+pub struct User {
+    pub id: String,
+    pub username: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Vault {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileRow {
+    pub rel_path: String,
+    pub latest_version: i64,
+    pub latest_manifest: Option<String>,
+    pub is_deleted: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct VersionRow {
+    pub version: i64,
+    pub manifest_hash: String,
+    pub file_size: i64,
+    pub file_hash: String,
+    pub author_user_id: String,
+    pub device_id: String,
+    pub comment: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LockRow {
+    pub rel_path: String,
+    pub owner_user_id: String,
+    pub owner_username: String,
+    pub owner_device_id: String,
+    pub acquired_at: i64,
+    pub heartbeat_at: i64,
+    pub expires_at: i64,
+}
+
+impl LockRow {
+    pub fn is_expired(&self, now: i64) -> bool {
+        self.expires_at <= now
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChunkRow {
+    pub chunk_hash: String,
+    pub raw_size: i64,
+    pub stored_size: i64,
+    pub codec: String,
+    pub storage_key: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChangeRow {
+    pub seq: i64,
+    pub vault_id: String,
+    pub rel_path: String,
+    pub event_type: String,
+    pub payload_json: String,
+    pub created_at: i64,
+}
+
+/// Outcome of a lock acquisition attempt.
+pub enum AcquireOutcome {
+    Granted(LockRow),
+    Conflict(LockRow),
+}
+
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl Db {
+    pub fn open(path: &std::path::Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening sqlite at {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    // ---- users ----
+
+    pub fn create_user(&self, id: &str, username: &str, token_hash: &str, role: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO users (id, username, token_hash, role, created_at) VALUES (?1,?2,?3,?4,?5)",
+            params![id, username, token_hash, role, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn user_by_token(&self, token_hash: &str) -> Result<Option<User>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, username, role FROM users WHERE token_hash = ?1",
+            params![token_hash],
+            |r| Ok(User { id: r.get(0)?, username: r.get(1)?, role: r.get(2)? }),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn user_by_name(&self, username: &str) -> Result<Option<User>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, username, role FROM users WHERE username = ?1",
+            params![username],
+            |r| Ok(User { id: r.get(0)?, username: r.get(1)?, role: r.get(2)? }),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_users(&self) -> Result<Vec<User>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, username, role FROM users ORDER BY username")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(User { id: r.get(0)?, username: r.get(1)?, role: r.get(2)? })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn user_count(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
+    }
+
+    // ---- vaults ----
+
+    pub fn create_vault(&self, id: &str, name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO vaults (id, name, created_at) VALUES (?1,?2,?3)",
+            params![id, name, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_vault(&self, id: &str) -> Result<Option<Vault>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name FROM vaults WHERE id = ?1 OR name = ?1",
+            params![id],
+            |r| Ok(Vault { id: r.get(0)?, name: r.get(1)? }),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_vaults(&self) -> Result<Vec<Vault>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name FROM vaults ORDER BY name")?;
+        let rows = stmt
+            .query_map([], |r| Ok(Vault { id: r.get(0)?, name: r.get(1)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // ---- files / versions ----
+
+    pub fn get_file(&self, vault_id: &str, rel_path: &str) -> Result<Option<FileRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT rel_path, latest_version, latest_manifest, is_deleted, updated_at FROM files WHERE vault_id=?1 AND rel_path=?2",
+            params![vault_id, rel_path],
+            |r| Ok(FileRow {
+                rel_path: r.get(0)?,
+                latest_version: r.get(1)?,
+                latest_manifest: r.get(2)?,
+                is_deleted: r.get::<_, i64>(3)? != 0,
+                updated_at: r.get(4)?,
+            }),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_files(&self, vault_id: &str, include_deleted: bool) -> Result<Vec<FileRow>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if include_deleted {
+            "SELECT rel_path, latest_version, latest_manifest, is_deleted, updated_at FROM files WHERE vault_id=?1"
+        } else {
+            "SELECT rel_path, latest_version, latest_manifest, is_deleted, updated_at FROM files WHERE vault_id=?1 AND is_deleted=0"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![vault_id], |r| {
+                Ok(FileRow {
+                    rel_path: r.get(0)?,
+                    latest_version: r.get(1)?,
+                    latest_manifest: r.get(2)?,
+                    is_deleted: r.get::<_, i64>(3)? != 0,
+                    updated_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Atomically record a new file version. Returns the assigned version number.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_version(
+        &self,
+        vault_id: &str,
+        rel_path: &str,
+        manifest_hash: &str,
+        file_size: i64,
+        file_hash: &str,
+        author_user_id: &str,
+        device_id: &str,
+        comment: &str,
+        event_payload: &str,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+
+        let (version, parent_manifest): (i64, Option<String>) = tx
+            .query_row(
+                "SELECT latest_version, latest_manifest FROM files WHERE vault_id=?1 AND rel_path=?2",
+                params![vault_id, rel_path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, None));
+        let new_version = version + 1;
+
+        tx.execute(
+            "INSERT INTO files (vault_id, rel_path, latest_version, latest_manifest, is_deleted, updated_at)
+             VALUES (?1,?2,?3,?4,0,?5)
+             ON CONFLICT(vault_id, rel_path) DO UPDATE SET
+               latest_version=excluded.latest_version,
+               latest_manifest=excluded.latest_manifest,
+               is_deleted=0,
+               updated_at=excluded.updated_at",
+            params![vault_id, rel_path, new_version, manifest_hash, now()],
+        )?;
+
+        tx.execute(
+            "INSERT INTO file_versions (vault_id, rel_path, version, manifest_hash, file_size, file_hash, author_user_id, device_id, comment, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![vault_id, rel_path, new_version, manifest_hash, file_size, file_hash, author_user_id, device_id, comment, now()],
+        )?;
+
+        // Keep parent linkage discoverable via change payload.
+        let mut payload: serde_json::Value = serde_json::from_str(event_payload).unwrap_or(serde_json::json!({}));
+        if let serde_json::Value::Object(ref mut m) = payload {
+            m.insert("parent_manifest_hash".into(), serde_json::json!(parent_manifest.unwrap_or_default()));
+            m.insert("version".into(), serde_json::json!(new_version));
+        }
+        tx.execute(
+            "INSERT INTO change_log (vault_id, rel_path, event_type, payload_json, created_at) VALUES (?1,?2,'UPSERT_VERSION',?3,?4)",
+            params![vault_id, rel_path, payload.to_string(), now()],
+        )?;
+
+        tx.commit()?;
+        Ok(new_version)
+    }
+
+    pub fn mark_deleted(&self, vault_id: &str, rel_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO files (vault_id, rel_path, latest_version, latest_manifest, is_deleted, updated_at)
+             VALUES (?1,?2,0,NULL,1,?3)
+             ON CONFLICT(vault_id, rel_path) DO UPDATE SET is_deleted=1, updated_at=excluded.updated_at",
+            params![vault_id, rel_path, now()],
+        )?;
+        tx.execute(
+            "INSERT INTO change_log (vault_id, rel_path, event_type, payload_json, created_at) VALUES (?1,?2,'DELETE','{}',?3)",
+            params![vault_id, rel_path, now()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn file_versions(&self, vault_id: &str, rel_path: &str) -> Result<Vec<VersionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT version, manifest_hash, file_size, file_hash, author_user_id, device_id, comment, created_at
+             FROM file_versions WHERE vault_id=?1 AND rel_path=?2 ORDER BY version DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![vault_id, rel_path], |r| {
+                Ok(VersionRow {
+                    version: r.get(0)?,
+                    manifest_hash: r.get(1)?,
+                    file_size: r.get(2)?,
+                    file_hash: r.get(3)?,
+                    author_user_id: r.get(4)?,
+                    device_id: r.get(5)?,
+                    comment: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_version(&self, vault_id: &str, rel_path: &str, version: i64) -> Result<Option<VersionRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT version, manifest_hash, file_size, file_hash, author_user_id, device_id, comment, created_at
+             FROM file_versions WHERE vault_id=?1 AND rel_path=?2 AND version=?3",
+            params![vault_id, rel_path, version],
+            |r| Ok(VersionRow {
+                version: r.get(0)?,
+                manifest_hash: r.get(1)?,
+                file_size: r.get(2)?,
+                file_hash: r.get(3)?,
+                author_user_id: r.get(4)?,
+                device_id: r.get(5)?,
+                comment: r.get(6)?,
+                created_at: r.get(7)?,
+            }),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    // ---- locks ----
+
+    /// Try to acquire a lock. `now`-expired locks are treated as free.
+    /// Same owner re-acquiring refreshes the lease.
+    pub fn acquire_lock(
+        &self,
+        vault_id: &str,
+        rel_path: &str,
+        user_id: &str,
+        username: &str,
+        device_id: &str,
+        ttl_secs: i64,
+    ) -> Result<AcquireOutcome> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let now = now();
+
+        let existing = tx
+            .query_row(
+                "SELECT rel_path, owner_user_id, owner_username, owner_device_id, acquired_at, heartbeat_at, expires_at
+                 FROM locks WHERE vault_id=?1 AND rel_path=?2",
+                params![vault_id, rel_path],
+                |r| {
+                    Ok(LockRow {
+                        rel_path: r.get(0)?,
+                        owner_user_id: r.get(1)?,
+                        owner_username: r.get(2)?,
+                        owner_device_id: r.get(3)?,
+                        acquired_at: r.get(4)?,
+                        heartbeat_at: r.get(5)?,
+                        expires_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(lock) = existing {
+            if !lock.is_expired(now) {
+                if lock.owner_user_id == user_id {
+                    // refresh lease
+                    let new_exp = now + ttl_secs;
+                    tx.execute(
+                        "UPDATE locks SET heartbeat_at=?1, expires_at=?2 WHERE vault_id=?3 AND rel_path=?4",
+                        params![now, new_exp, vault_id, rel_path],
+                    )?;
+                    let refreshed = LockRow { heartbeat_at: now, expires_at: new_exp, ..lock };
+                    tx.execute(
+                        "INSERT INTO change_log (vault_id, rel_path, event_type, payload_json, created_at) VALUES (?1,?2,'LOCK_ACQUIRED',?3,?4)",
+                        params![vault_id, rel_path, serde_json::json!({"owner": username, "expires_at": new_exp}).to_string(), now],
+                    )?;
+                    tx.commit()?;
+                    return Ok(AcquireOutcome::Granted(refreshed));
+                }
+                // conflict; still log nothing
+                tx.commit()?;
+                return Ok(AcquireOutcome::Conflict(lock));
+            }
+            // expired -> fall through and take over
+        }
+
+        let expires = now + ttl_secs;
+        tx.execute(
+            "INSERT INTO locks (vault_id, rel_path, owner_user_id, owner_username, owner_device_id, acquired_at, heartbeat_at, expires_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?6,?7)
+             ON CONFLICT(vault_id, rel_path) DO UPDATE SET
+               owner_user_id=excluded.owner_user_id,
+               owner_username=excluded.owner_username,
+               owner_device_id=excluded.owner_device_id,
+               acquired_at=excluded.acquired_at,
+               heartbeat_at=excluded.heartbeat_at,
+               expires_at=excluded.expires_at",
+            params![vault_id, rel_path, user_id, username, device_id, now, expires],
+        )?;
+        tx.execute(
+            "INSERT INTO change_log (vault_id, rel_path, event_type, payload_json, created_at) VALUES (?1,?2,'LOCK_ACQUIRED',?3,?4)",
+            params![vault_id, rel_path, serde_json::json!({"owner": username, "expires_at": expires}).to_string(), now],
+        )?;
+        tx.commit()?;
+        Ok(AcquireOutcome::Granted(LockRow {
+            rel_path: rel_path.to_string(),
+            owner_user_id: user_id.to_string(),
+            owner_username: username.to_string(),
+            owner_device_id: device_id.to_string(),
+            acquired_at: now,
+            heartbeat_at: now,
+            expires_at: expires,
+        }))
+    }
+
+    /// Release locks owned by `user_id` on the given paths.
+    /// Returns paths actually released.
+    pub fn release_locks(&self, vault_id: &str, paths: &[String], user_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let mut released = Vec::new();
+        for p in paths {
+            let n = tx.execute(
+                "DELETE FROM locks WHERE vault_id=?1 AND rel_path=?2 AND owner_user_id=?3",
+                params![vault_id, p, user_id],
+            )?;
+            if n > 0 {
+                released.push(p.clone());
+                tx.execute(
+                    "INSERT INTO change_log (vault_id, rel_path, event_type, payload_json, created_at) VALUES (?1,?2,'LOCK_RELEASED','{}',?3)",
+                    params![vault_id, p, now()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(released)
+    }
+
+    /// Force-release a lock regardless of owner (admin). Returns true if a lock existed.
+    pub fn force_release(&self, vault_id: &str, rel_path: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let n = tx.execute(
+            "DELETE FROM locks WHERE vault_id=?1 AND rel_path=?2",
+            params![vault_id, rel_path],
+        )?;
+        if n > 0 {
+            tx.execute(
+                "INSERT INTO change_log (vault_id, rel_path, event_type, payload_json, created_at) VALUES (?1,?2,'LOCK_RELEASED',?3,?4)",
+                params![vault_id, rel_path, serde_json::json!({"forced": true}).to_string(), now()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Heartbeat: extend leases for paths locked by this user/device.
+    pub fn heartbeat(&self, vault_id: &str, paths: &[String], user_id: &str, device_id: &str, ttl_secs: i64) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let now = now();
+        let new_exp = now + ttl_secs;
+        let mut n = 0;
+        for p in paths {
+            n += conn.execute(
+                "UPDATE locks SET heartbeat_at=?1, expires_at=?2 WHERE vault_id=?3 AND rel_path=?4 AND owner_user_id=?5 AND owner_device_id=?6",
+                params![now, new_exp, vault_id, p, user_id, device_id],
+            )?;
+        }
+        Ok(n)
+    }
+
+    pub fn get_locks(&self, vault_id: &str, paths: Option<&[String]>) -> Result<Vec<LockRow>> {
+        let conn = self.conn.lock().unwrap();
+        let now = now();
+        if let Some(ps) = paths {
+            if !ps.is_empty() {
+                let placeholders = ps.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!(
+                    "SELECT rel_path, owner_user_id, owner_username, owner_device_id, acquired_at, heartbeat_at, expires_at
+                     FROM locks WHERE vault_id=?1 AND expires_at > ?2 AND rel_path IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut params_vec: Vec<&dyn rusqlite::types::ToSql> = vec![&vault_id, &now];
+                for p in ps {
+                    params_vec.push(p);
+                }
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(params_vec), lock_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                return Ok(rows);
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT rel_path, owner_user_id, owner_username, owner_device_id, acquired_at, heartbeat_at, expires_at
+             FROM locks WHERE vault_id=?1 AND expires_at > ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![vault_id, now], lock_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Remove all expired locks; returns count removed. Used by sweeper.
+    pub fn sweep_expired_locks(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM locks WHERE expires_at <= ?1", params![now()])?;
+        Ok(n)
+    }
+
+    // ---- chunks ----
+
+    pub fn chunk_exists(&self, hash: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT 1 FROM chunks WHERE chunk_hash=?1",
+            params![hash],
+            |_| Ok(()),
+        ).optional()?.is_some())
+    }
+
+    pub fn missing_chunks(&self, hashes: &[String]) -> Result<Vec<String>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        // chunked IN queries to stay under SQLITE_MAX_VARIABLE_NUMBER
+        for chunk in hashes.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT chunk_hash FROM chunks WHERE chunk_hash IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let present: std::collections::HashSet<String> = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for h in chunk {
+                if !present.contains(h) {
+                    out.push(h.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn put_chunk(&self, hash: &str, raw_size: i64, stored_size: i64, codec: &str, storage_key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO chunks (chunk_hash, raw_size, stored_size, codec, storage_key, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![hash, raw_size, stored_size, codec, storage_key, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_chunk(&self, hash: &str) -> Result<Option<ChunkRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT chunk_hash, raw_size, stored_size, codec, storage_key FROM chunks WHERE chunk_hash=?1",
+            params![hash],
+            |r| Ok(ChunkRow {
+                chunk_hash: r.get(0)?,
+                raw_size: r.get(1)?,
+                stored_size: r.get(2)?,
+                codec: r.get(3)?,
+                storage_key: r.get(4)?,
+            }),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    // ---- change log ----
+
+    pub fn changes_since(&self, vault_id: &str, since_seq: i64, limit: i64) -> Result<Vec<ChangeRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT seq, vault_id, rel_path, event_type, payload_json, created_at
+             FROM change_log WHERE vault_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![vault_id, since_seq, limit], |r| {
+                Ok(ChangeRow {
+                    seq: r.get(0)?,
+                    vault_id: r.get(1)?,
+                    rel_path: r.get(2)?,
+                    event_type: r.get(3)?,
+                    payload_json: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn latest_seq(&self, vault_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq),0) FROM change_log WHERE vault_id=?1",
+                params![vault_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0))
+    }
+}
+
+fn lock_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LockRow> {
+    Ok(LockRow {
+        rel_path: r.get(0)?,
+        owner_user_id: r.get(1)?,
+        owner_username: r.get(2)?,
+        owner_device_id: r.get(3)?,
+        acquired_at: r.get(4)?,
+        heartbeat_at: r.get(5)?,
+        expires_at: r.get(6)?,
+    })
+}

@@ -1,0 +1,29 @@
+# Midnight PDM server — systemd unit (Linux)
+# Install:
+#   sudo cp deploy/pdm-server.service /etc/systemd/system/pdm-server.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pdm-server
+[Unit]
+Description=Midnight PDM server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pdm
+Group=pdm
+ExecStart=/usr/local/bin/pdm-server --config /etc/pdm/server.toml
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info,pdm_server=info
+# First-boot admin token (only used when the DB has no users yet):
+# Environment=PDM_ADMIN_TOKEN=change-me-long-random
+# Environment=PDM_DATA_DIR=/var/lib/pdm-server
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/pdm-server /mnt/backups/pdm
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+# Rust
+target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Dolphin plugin build
+dolphin-plugin/build/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Runtime data (never commit vaults/state)
+pdm-data/
+*.pdm-tmp*

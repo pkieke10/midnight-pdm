@@ -1,0 +1,13 @@
+# Midnight PDM server image
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release -p pdm-server
+
+FROM debian:bookworm-slim
+RUN useradd -r -u 10001 -d /var/lib/pdm-server pdm
+COPY --from=build /src/target/release/pdm-server /usr/local/bin/pdm-server
+VOLUME /var/lib/pdm-server
+USER pdm
+EXPOSE 8443
+ENTRYPOINT ["pdm-server", "--config", "/etc/pdm/server.toml"]

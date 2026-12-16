@@ -1,0 +1,28 @@
+services:
+  pdm-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    image: midnight-pdm/server:latest
+    container_name: pdm-server
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - pdm_data:/var/lib/pdm-server
+      - pdm_backups:/mnt/backups/pdm
+    environment:
+      - PDM_CONFIG=/etc/pdm/server.toml
+      - PDM_ADMIN_TOKEN=${PDM_ADMIN_TOKEN:-change-me}
+      - RUST_LOG=info,pdm_server=debug
+    configs:
+      - source: server_cfg
+        target: /etc/pdm/server.toml
+
+configs:
+  server_cfg:
+    file: ./server.toml
+
+volumes:
+  pdm_data:
+  pdm_backups:

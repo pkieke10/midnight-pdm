@@ -1,0 +1,10 @@
+{
+    "KPlugin": {
+        "Description": "File locking and sync via Midnight PDM daemon",
+        "Name": "Midnight PDM",
+        "ServiceTypes": [
+            "KFileItemAction/Plugin"
+        ],
+        "X-KDE-Library": "pdm_dolphin_plugin"
+    }
+}
