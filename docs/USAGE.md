@@ -62,8 +62,24 @@ Paths are **vault-relative** with forward slashes, e.g.
 
 ## Dolphin plugin (KDE)
 
-Right-click inside the vault → *PDM* submenu actions. The plugin queries the
-daemon with a ~250ms timeout and degrades gracefully when it's offline.
+Right-click a file/folder inside the vault → **Midnight PDM** submenu:
+
+- **Lock** / **Unlock** — acquire or release a checkout lock
+- **Sync Now** — flush pending commits and pull remote changes
+- **Show in Midnight PDM** — opens the file's status/history in `pdm-ui`
+
+The plugin queries the daemon over the same IPC socket as `pdm-cli` with a
+short timeout and degrades gracefully when it's offline.
+
+Install (KF6 — verified on KDE Plasma 6):
+
+```bash
+cd dolphin-plugin
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+cmake --build build -j$(nproc)
+sudo cmake --install build   # .so + service metadata
+# restart Dolphin (or log out/in)
+```
 
 ## Conflicts & offline work
 

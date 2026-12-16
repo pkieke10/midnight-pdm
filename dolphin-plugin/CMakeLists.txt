@@ -28,3 +28,7 @@ target_link_libraries(pdm_dolphin_plugin PRIVATE
     KF6::WidgetsAddons
     Qt6::Network
 )
+
+# KService metadata so Dolphin/KF discovers the plugin.
+install(FILES pdmfileitemaction.desktop
+    DESTINATION ${KDE_INSTALL_DATADIR}/kf6/kfileitemaction)

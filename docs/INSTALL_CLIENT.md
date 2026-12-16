@@ -29,7 +29,30 @@ On Windows, build the same packages with the MSVC toolchain; binaries land in
 Suggested install locations:
 
 - **Linux:** `~/.local/bin/` (or `/usr/local/bin` for multi-user)
-- **Windows:** `C:\Program Files\MidnightPDM\`
+- **Windows:** `%LOCALAPPDATA%\Programs\MidnightPDM\` (per-user, no admin)
+
+## Windows quick setup
+
+**Installer (recommended):** grab `MidnightPDM-Setup-*.exe` from
+[GitHub Releases](https://github.com/pkieke10/midnight-pdm/releases) — it
+installs the binaries, a desktop shortcut, and logon autostart for
+`pdm-daemon`. Then launch **Midnight PDM** and use the setup wizard
+(server login → vault pick → local folder).
+
+**Script:** `deploy\windows-setup.ps1` does the same from a repo clone or
+release zip — it builds with cargo if present, otherwise downloads the
+release zip:
+
+```powershell
+.\deploy\windows-setup.ps1 -Server https://pdm.example.com:8443 `
+    -Username alice -Password <pw> -VaultPath D:\CAD_Vault
+# or API token instead of -Password:
+.\deploy\windows-setup.ps1 -Token <api-token> -Username alice -VaultPath D:\CAD_Vault
+```
+
+Password logins are exchanged for a 10-year device token automatically.
+The script writes `%APPDATA%\pdm\client.toml`, adds the install dir to the
+user PATH, and registers `pdm-daemon` in `HKCU\...\Run`.
 
 ## First-run setup
 

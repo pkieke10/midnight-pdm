@@ -1,0 +1,77 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release -p pdm-server -p pdm-daemon -p pdm-cli -p pdm-ui
+      - name: Stage binaries
+        run: |
+          New-Item -ItemType Directory -Force deploy\binaries | Out-Null
+          Copy-Item target\release\pdm-server.exe, target\release\pdm-daemon.exe, `
+                    target\release\pdm-cli.exe, target\release\pdm-ui.exe deploy\binaries\
+      - name: Install NSIS
+        run: choco install nsis -y
+      - name: Build installer
+        run: |
+          $ver = "${{ github.ref_name }}" -replace '^v',''
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=$ver deploy\installer.nsi
+      - name: Package portable zip
+        run: |
+          Compress-Archive -Path deploy\binaries\* -DestinationPath midnight-pdm-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          path: |
+            MidnightPDM-Setup-*.exe
+            midnight-pdm-windows-x64.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release -p pdm-server -p pdm-daemon -p pdm-cli -p pdm-ui
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/pdm-server target/release/pdm-daemon \
+             target/release/pdm-cli target/release/pdm-ui dist/
+          tar -czf midnight-pdm-linux-x64.tar.gz -C dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-binaries
+          path: midnight-pdm-linux-x64.tar.gz
+
+  release:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**
+          generate_release_notes: true
