@@ -72,7 +72,59 @@ enum UiMsg {
     SyncSummary(SyncSummaryDto),
     Versions(Vec<VersionEntryDto>),
     OpResult(OperationResult),
+    /// Wizard: auth succeeded; carries the long-lived device token.
+    Authed { token: String },
+    /// Wizard: vault list fetched from server (id, name).
+    Vaults(Vec<(String, String)>),
+    /// Wizard: new vault created server-side.
+    VaultCreated { id: String, name: String },
     Error(String),
+}
+
+// ---------- server HTTP helpers (blocking, run on worker threads) ----------
+
+fn api_json(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = match method {
+        "GET" => client.get(url),
+        "POST" => client.post(url),
+        "DELETE" => client.delete(url),
+        _ => return Err("bad method".into()),
+    };
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req.send().map_err(|e| format!("network: {e}"))?;
+    let status = resp.status();
+    let v: serde_json::Value = resp.json().map_err(|e| format!("bad json: {e}"))?;
+    if !status.is_success() {
+        let msg = v
+            .get("message")
+            .or_else(|| v.get("error"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("request failed")
+            .to_string();
+        return Err(format!("HTTP {}: {}", status.as_u16(), msg));
+    }
+    Ok(v)
+}
+
+/// Run blocking HTTP work on a thread; result arrives via the UI inbox.
+fn spawn_http(tx: Sender<UiMsg>, f: impl FnOnce() -> UiMsg + Send + 'static) {
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
 }
 
 struct Ipc {
@@ -80,12 +132,13 @@ struct Ipc {
 }
 
 impl Ipc {
-    fn spawn() -> (Self, Receiver<UiMsg>) {
+    fn spawn() -> (Self, Receiver<UiMsg>, Sender<UiMsg>) {
         let (req_tx, req_rx) = channel::<Request>();
         let (msg_tx, msg_rx) = channel::<UiMsg>();
+        let worker_tx = msg_tx.clone();
         std::thread::spawn(move || {
             while let Ok(req) = req_rx.recv() {
-                let msg_tx = msg_tx.clone();
+                let msg_tx = worker_tx.clone();
                 std::thread::spawn(move || {
                     let msg = match pdm_ipc::request(&req) {
                         Ok(resp) => match resp {
@@ -104,7 +157,7 @@ impl Ipc {
                 });
             }
         });
-        (Self { tx: req_tx }, msg_rx)
+        (Self { tx: req_tx }, msg_rx, msg_tx)
     }
 
     fn call(&self, req: Request) {
@@ -117,6 +170,7 @@ impl Ipc {
 struct PdmApp {
     ipc: Ipc,
     inbox: Receiver<UiMsg>,
+    inbox_tx: Sender<UiMsg>,
 
     cfg: ClientCfg,
     statuses: Vec<FileStatusDto>,
@@ -130,20 +184,39 @@ struct PdmApp {
     // wizard fields
     wiz_server: String,
     wiz_token: String,
+    wiz_pass: String,
     wiz_user: String,
     wiz_vault: String,
     wiz_exts: String,
+    wiz_vaults: Vec<(String, String)>,
+    wiz_vault_sel: usize,
+    wiz_new_vault: String,
+    wiz_authed: bool,
+    wiz_busy: bool,
     last_refresh: std::time::Instant,
 }
 
 impl PdmApp {
     fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        let (ipc, inbox) = Ipc::spawn();
+        let (ipc, inbox, inbox_tx) = Ipc::spawn();
         let cfg = load_cfg();
         let configured = !cfg.server_url.is_empty() && !cfg.token.is_empty() && !cfg.vault_path.as_os_str().is_empty();
+        // prefill wizard from existing config when re-opening Setup
+        let (wiz_server, wiz_user, wiz_vault, wiz_exts, wiz_token) = if configured {
+            (
+                cfg.server_url.clone(),
+                cfg.username.clone(),
+                cfg.vault_path.display().to_string(),
+                cfg.auto_lock_extensions.join(","),
+                cfg.token.clone(),
+            )
+        } else {
+            (String::new(), String::new(), String::new(), ".sldprt,.sldasm,.slddrw".into(), String::new())
+        };
         let mut app = Self {
             ipc,
             inbox,
+            inbox_tx,
             show_wizard: !configured,
             cfg,
             statuses: vec![],
@@ -153,11 +226,17 @@ impl PdmApp {
             status_msg: String::new(),
             filter: String::new(),
             selected: None,
-            wiz_server: String::new(),
-            wiz_token: String::new(),
-            wiz_user: String::new(),
-            wiz_vault: String::new(),
-            wiz_exts: ".sldprt,.sldasm,.slddrw".into(),
+            wiz_server,
+            wiz_token,
+            wiz_pass: String::new(),
+            wiz_user,
+            wiz_vault,
+            wiz_exts,
+            wiz_vaults: vec![],
+            wiz_vault_sel: 0,
+            wiz_new_vault: String::new(),
+            wiz_authed: configured,
+            wiz_busy: false,
             last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(60),
         };
         app.refresh_all();
@@ -198,17 +277,165 @@ impl PdmApp {
                     self.refresh_all();
                 }
                 UiMsg::Versions(v) => self.versions = v,
+                UiMsg::Authed { token } => {
+                    self.wiz_token = token;
+                    self.wiz_authed = true;
+                    self.wiz_busy = false;
+                    self.status_msg = "authenticated — select a vault".into();
+                    self.fetch_vaults();
+                }
+                UiMsg::Vaults(v) => {
+                    self.wiz_vaults = v;
+                    self.wiz_vault_sel = 0;
+                    self.wiz_busy = false;
+                }
+                UiMsg::VaultCreated { id, name } => {
+                    self.wiz_vaults.push((id.clone(), name.clone()));
+                    self.wiz_vault_sel = self.wiz_vaults.len() - 1;
+                    self.wiz_busy = false;
+                    self.status_msg = format!("vault '{name}' created");
+                }
                 UiMsg::OpResult(r) => {
                     self.status_msg = if r.ok { r.message.clone() } else { format!("error: {}", r.message) };
                     self.refresh_all();
                 }
-                UiMsg::Error(e) => self.status_msg = format!("ipc error: {e}"),
+                UiMsg::Error(e) => {
+                    self.wiz_busy = false;
+                    self.status_msg = format!("error: {e}");
+                }
             }
         }
     }
 
     fn selected_paths(&self) -> Vec<String> {
         self.selected.iter().cloned().collect()
+    }
+
+    // ---------- wizard helpers ----------
+
+    fn wiz_server_base(&self) -> String {
+        self.wiz_server.trim_end_matches('/').to_string()
+    }
+
+    /// Password login -> session token -> long-lived device token (10y).
+    /// Token auth is used as-is (already long-lived).
+    fn wizard_authenticate(&mut self) {
+        if self.wiz_busy {
+            return;
+        }
+        let server = self.wiz_server_base();
+        let user = self.wiz_user.trim().to_string();
+        let pass = self.wiz_pass.clone();
+        let token = self.wiz_token.trim().to_string();
+        if server.is_empty() || user.is_empty() {
+            self.status_msg = "server URL and username required".into();
+            return;
+        }
+        if token.is_empty() && pass.is_empty() {
+            self.status_msg = "enter a password or API token".into();
+            return;
+        }
+        self.wiz_busy = true;
+        let tx = self.inbox_tx.clone();
+        spawn_http(tx, move || {
+            let base = format!("{server}/api/v1");
+            if !token.is_empty() {
+                // API token: verify it works by listing vaults.
+                return match api_json("GET", &format!("{base}/vaults"), Some(&token), None) {
+                    Ok(_) => UiMsg::Authed { token },
+                    Err(e) => UiMsg::Error(e),
+                };
+            }
+            // Password login -> 30d session -> exchange for 10y device token.
+            let r = (|| -> Result<String, String> {
+                let login = api_json(
+                    "POST",
+                    &format!("{base}/auth/login"),
+                    None,
+                    Some(serde_json::json!({ "username": user, "password": pass })),
+                )?;
+                let session = login
+                    .get("token")
+                    .and_then(|t| t.as_str())
+                    .ok_or("login did not return a session token")?;
+                let sess = api_json(
+                    "POST",
+                    &format!("{base}/auth/session"),
+                    Some(session),
+                    Some(serde_json::json!({ "ttl_days": 3650 })),
+                )?;
+                sess.get("token")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| "session exchange failed".to_string())
+            })();
+            match r {
+                Ok(t) => UiMsg::Authed { token: t },
+                Err(e) => UiMsg::Error(e),
+            }
+        });
+    }
+
+    fn fetch_vaults(&mut self) {
+        let server = self.wiz_server_base();
+        let token = self.wiz_token.clone();
+        if server.is_empty() || token.is_empty() {
+            return;
+        }
+        let tx = self.inbox_tx.clone();
+        spawn_http(tx, move || {
+            let base = format!("{server}/api/v1");
+            match api_json("GET", &format!("{base}/vaults"), Some(&token), None) {
+                Ok(v) => {
+                    let list: Vec<(String, String)> = v
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|o| {
+                                    Some((
+                                        o.get("id")?.as_str()?.to_string(),
+                                        o.get("name")?.as_str()?.to_string(),
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    UiMsg::Vaults(list)
+                }
+                Err(e) => UiMsg::Error(e),
+            }
+        });
+    }
+
+    fn create_vault(&mut self) {
+        let server = self.wiz_server_base();
+        let token = self.wiz_token.clone();
+        let name = self.wiz_new_vault.trim().to_string();
+        if name.is_empty() {
+            self.status_msg = "enter a vault name".into();
+            return;
+        }
+        self.wiz_busy = true;
+        let tx = self.inbox_tx.clone();
+        spawn_http(tx, move || {
+            let base = format!("{server}/api/v1");
+            match api_json(
+                "POST",
+                &format!("{base}/vaults"),
+                Some(&token),
+                Some(serde_json::json!({ "name": name })),
+            ) {
+                Ok(v) => UiMsg::VaultCreated {
+                    id: v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                },
+                Err(e) => UiMsg::Error(e),
+            }
+        });
+    }
+
+    fn selected_vault_id(&self) -> Option<String> {
+        self.wiz_vaults.get(self.wiz_vault_sel).map(|(id, _)| id.clone())
     }
 }
 
@@ -374,26 +601,82 @@ impl eframe::App for PdmApp {
 
         // ---------- setup wizard ----------
         if self.show_wizard {
+            let mut auth_clicked = false;
+            let mut fetch_clicked = false;
+            let mut create_clicked = false;
+            let mut save_clicked = false;
+            let mut close_clicked = false;
             egui::Window::new("Midnight PDM — Setup")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label("Point this workstation at your pdm-server and vault folder.");
+                    ui.label("Connect this workstation to your pdm-server, pick a vault, choose a local folder.");
                     ui.add_space(8.0);
-                    egui::Grid::new("wiz").num_columns(2).show(ui, |ui| {
+
+                    // --- server & account ---
+                    egui::Grid::new("wiz_srv").num_columns(2).show(ui, |ui| {
                         ui.label("Server URL");
-                        ui.text_edit_singleline(&mut self.wiz_server);
+                        ui.add(egui::TextEdit::singleline(&mut self.wiz_server).hint_text("https://pdm.example.com:8443"));
                         ui.end_row();
                         ui.label("Username");
                         ui.text_edit_singleline(&mut self.wiz_user);
                         ui.end_row();
-                        ui.label("Auth token");
-                        ui.add(egui::TextEdit::singleline(&mut self.wiz_token).password(true));
+                        ui.label("Password");
+                        ui.add(egui::TextEdit::singleline(&mut self.wiz_pass).password(true).hint_text("for web login"));
                         ui.end_row();
-                        ui.label("Vault folder");
+                        ui.label("— or API token —");
+                        ui.add(egui::TextEdit::singleline(&mut self.wiz_token).password(true).hint_text("daemon/CLI token"));
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        let can_auth = !self.wiz_busy
+                            && !self.wiz_server.trim().is_empty()
+                            && !self.wiz_user.trim().is_empty()
+                            && (!self.wiz_pass.is_empty() || !self.wiz_token.trim().is_empty());
+                        if ui.add_enabled(can_auth, egui::Button::new("Sign in")).clicked() {
+                            auth_clicked = true;
+                        }
+                        if self.wiz_authed {
+                            ui.label("✓ authenticated");
+                            if ui.button("Reload vaults").clicked() {
+                                fetch_clicked = true;
+                            }
+                        }
+                        if self.wiz_busy {
+                            ui.spinner();
+                            ui.weak("working…");
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    // --- vault selection ---
+                    ui.label("Vault (stored on the server — pick one or create new):");
+                    if self.wiz_vaults.is_empty() {
+                        ui.weak("  sign in and load vaults to choose");
+                    } else {
+                        let names: Vec<String> = self.wiz_vaults.iter().map(|(_, n)| n.clone()).collect();
+                        egui::ComboBox::from_id_salt("wiz_vault")
+                            .selected_text(if self.wiz_vault_sel < names.len() { &names[self.wiz_vault_sel] } else { "—" })
+                            .show_ui(ui, |ui| {
+                                for (i, n) in names.iter().enumerate() {
+                                    ui.selectable_value(&mut self.wiz_vault_sel, i, n);
+                                }
+                            });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.wiz_new_vault).hint_text("new vault name").desired_width(180.0));
+                        if ui.add_enabled(self.wiz_authed && !self.wiz_busy, egui::Button::new("Create vault")).clicked() {
+                            create_clicked = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    // --- local folder & options ---
+                    egui::Grid::new("wiz_local").num_columns(2).show(ui, |ui| {
+                        ui.label("Local vault folder");
                         ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut self.wiz_vault);
+                            ui.add(egui::TextEdit::singleline(&mut self.wiz_vault).hint_text("/path/to/local/folder"));
                             if ui.button("…").clicked() {
                                 if let Some(p) = rfd::FileDialog::new().pick_folder() {
                                     self.wiz_vault = p.display().to_string();
@@ -407,33 +690,54 @@ impl eframe::App for PdmApp {
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Save & Start").clicked() {
-                            let exts: Vec<String> = self
-                                .wiz_exts
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            self.cfg.server_url = self.wiz_server.trim_end_matches('/').to_string();
-                            self.cfg.token = self.wiz_token.clone();
-                            self.cfg.username = self.wiz_user.clone();
-                            self.cfg.vault_path = PathBuf::from(&self.wiz_vault);
-                            self.cfg.vault_id = "main".into();
-                            self.cfg.auto_lock_extensions = exts;
-                            if let Err(e) = save_cfg(&self.cfg) {
-                                self.status_msg = format!("save failed: {e}");
-                            } else {
-                                // Ask the daemon to respawn with the new config.
-                                self.ipc.call(Request::ReloadConfig);
-                                self.status_msg = "configuration saved — daemon restarting".into();
-                                self.show_wizard = false;
-                            }
+                        let can_save = self.wiz_authed
+                            && self.selected_vault_id().is_some()
+                            && !self.wiz_vault.trim().is_empty();
+                        if ui.add_enabled(can_save, egui::Button::new("Save & Start")).clicked() {
+                            save_clicked = true;
                         }
                         if ui.button("Close").clicked() {
-                            self.show_wizard = false;
+                            close_clicked = true;
                         }
                     });
+                    if !self.wiz_authed {
+                        ui.weak("Sign in first — the vault list comes from the server.");
+                    }
                 });
+
+            if auth_clicked {
+                self.wizard_authenticate();
+            }
+            if fetch_clicked {
+                self.fetch_vaults();
+            }
+            if create_clicked {
+                self.create_vault();
+            }
+            if save_clicked {
+                let exts: Vec<String> = self
+                    .wiz_exts
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                self.cfg.server_url = self.wiz_server_base();
+                self.cfg.token = self.wiz_token.clone();
+                self.cfg.username = self.wiz_user.clone();
+                self.cfg.vault_path = PathBuf::from(&self.wiz_vault);
+                self.cfg.vault_id = self.selected_vault_id().unwrap_or_else(|| "main".into());
+                self.cfg.auto_lock_extensions = exts;
+                if let Err(e) = save_cfg(&self.cfg) {
+                    self.status_msg = format!("save failed: {e}");
+                } else {
+                    self.ipc.call(Request::ReloadConfig);
+                    self.status_msg = "configuration saved — daemon restarting".into();
+                    self.show_wizard = false;
+                }
+            }
+            if close_clicked {
+                self.show_wizard = false;
+            }
         }
     }
 }

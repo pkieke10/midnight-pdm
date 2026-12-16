@@ -36,10 +36,11 @@ Explorer/Dolphin/pdm-ui ──IPC──> pdm-daemon ──HTTPS──> pdm-serve
 cargo build --release -p pdm-server
 PDM_ADMIN_TOKEN=secret ./target/release/pdm-server --config deploy/server.dev.toml
 
-# 2. Client setup — or just launch 'Midnight PDM' from your app menu;
-#    the setup wizard runs automatically on first launch.
-pdm-cli setup --server http://127.0.0.1:8443 --token <user-token> \
-    --username <name> --vault /path/to/vault --auto-lock-exts .sldprt,.sldasm
+# 2. Client setup — launch 'Midnight PDM' from your app menu; the wizard
+#    signs you in (username+password or API token), lists the server's
+#    vaults to pick from (or create a new one), and asks for the local
+#    folder. Saving auto-restarts pdm-daemon.
+pdm-ui
 
 # 3. Run daemon (or install deploy/pdm-daemon.service as a systemd user unit)
 pdm-daemon &

@@ -372,6 +372,37 @@ pub async fn login(
     }))
 }
 
+/// Issue a longer-lived session token for the caller (e.g. daemon/device
+/// tokens after a web-UI password login). `ttl_days` capped at 10 years.
+#[derive(Deserialize)]
+pub struct SessionReq {
+    #[serde(default = "default_session_days")]
+    pub ttl_days: i64,
+}
+fn default_session_days() -> i64 {
+    30
+}
+
+#[derive(Serialize)]
+pub struct SessionResp {
+    pub token: String,
+    pub expires_in_days: i64,
+}
+
+pub async fn create_session_token(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<SessionReq>,
+) -> Result<Json<SessionResp>, (StatusCode, String)> {
+    let days = req.ttl_days.clamp(1, 3650);
+    let token = uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string();
+    state
+        .db
+        .create_session(&token_hash(&token), &auth.0.id, days * 24 * 3600)
+        .map_err(err)?;
+    Ok(Json(SessionResp { token, expires_in_days: days }))
+}
+
 /// Set (or change) the caller's password. Admins may pass `username` to set
 /// another user's password.
 pub async fn set_password(
@@ -900,6 +931,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/ping", get(ping))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/set_password", post(set_password))
+        .route("/api/v1/auth/session", post(create_session_token))
         .route("/api/v1/vaults", get(list_vaults).post(create_vault))
         .route("/api/v1/admin/users", get(list_users).post(create_user))
         .route("/api/v1/chunks/missing", post(missing_chunks))

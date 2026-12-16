@@ -719,30 +719,49 @@ impl Daemon {
             }),
             Request::ReloadConfig => {
                 // Respawn ourselves so the new client.toml is picked up.
-                // Detached child binds the same IPC socket after we exit.
-                match std::env::current_exe() {
-                    Ok(exe) => {
-                        let cfg = self.config_path.clone();
-                        let spawned = std::process::Command::new(exe)
+                // On unix, wrap in a shell that waits for this process to
+                // fully exit before exec'ing — otherwise the parent's socket
+                // cleanup can unlink the child's freshly-bound IPC socket.
+                let respawn = (|| -> std::io::Result<()> {
+                    let exe = std::env::current_exe()?;
+                    let cfg = self.config_path.clone();
+                    #[cfg(unix)]
+                    {
+                        let ppid = std::process::id();
+                        std::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(format!(
+                                "while kill -0 {ppid} 2>/dev/null; do sleep 0.1; done; exec '{}' --config '{}'",
+                                exe.display(),
+                                cfg.display()
+                            ))
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::process::Command::new(exe)
                             .arg("--config")
                             .arg(&cfg)
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
-                            .spawn();
-                        match spawned {
-                            Ok(_) => {
-                                tracing::info!("config reload requested; respawning daemon");
-                                tokio::spawn(async {
-                                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                                    std::process::exit(0);
-                                });
-                                Response::OperationResult(OperationResult::ok("daemon restarting with new config"))
-                            }
-                            Err(e) => Response::OperationResult(OperationResult::err(format!("respawn failed: {e}"))),
-                        }
+                            .spawn()?;
                     }
-                    Err(e) => Response::OperationResult(OperationResult::err(format!("cannot locate exe: {e}"))),
+                    Ok(())
+                })();
+                match respawn {
+                    Ok(_) => {
+                        tracing::info!("config reload requested; respawning daemon");
+                        tokio::spawn(async {
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            std::process::exit(0);
+                        });
+                        Response::OperationResult(OperationResult::ok("daemon restarting with new config"))
+                    }
+                    Err(e) => Response::OperationResult(OperationResult::err(format!("respawn failed: {e}"))),
                 }
             }
             Request::Shutdown => Response::Ack,
