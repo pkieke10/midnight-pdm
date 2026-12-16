@@ -7,6 +7,7 @@
 #include <QAction>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -114,11 +115,22 @@ QStringList PdmFileItemAction::selectedPaths(const KFileItemListProperties &info
     if (vault.isEmpty()) {
         return out;
     }
-    const QString vaultNorm = QDir::cleanPath(vault) + QLatin1Char('/');
+    // Canonicalize both sides so symlinks (e.g. ~/CAD-Vault -> /mnt/data/CAD-Vault)
+    // don't break the prefix check. Fall back to cleanPath if canonicalization fails.
+    QString vaultCanon = QFileInfo(vault).canonicalFilePath();
+    if (vaultCanon.isEmpty()) {
+        vaultCanon = QDir::cleanPath(vault);
+    }
     for (const QUrl &url : infos.urlList()) {
-        const QString local = url.toLocalFile();
-        if (local.startsWith(vaultNorm)) {
-            QString rel = local.mid(vaultNorm.size());
+        QString local = QFileInfo(url.toLocalFile()).canonicalFilePath();
+        if (local.isEmpty()) {
+            local = QDir::cleanPath(url.toLocalFile());
+        }
+        if (local == vaultCanon) {
+            continue; // the vault root itself has no rel path
+        }
+        if (local.startsWith(vaultCanon + QLatin1Char('/'))) {
+            QString rel = local.mid(vaultCanon.size() + 1);
             rel.replace(QDir::separator(), QLatin1Char('/'));
             out << rel;
         }
