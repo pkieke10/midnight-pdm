@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod config;
 mod core;
 mod ipc;
@@ -11,15 +13,36 @@ use core::Daemon;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Logging sink: stderr normally; a file on Windows release builds (no console).
+#[cfg(all(windows, not(debug_assertions)))]
+use std::io::Write as _;
+#[cfg(all(windows, not(debug_assertions)))]
+struct FileMakeWriter(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
+#[cfg(all(windows, not(debug_assertions)))]
+impl std::io::Write for FileMakeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.lock().unwrap().flush()
+    }
+}
+#[cfg(all(windows, not(debug_assertions)))]
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileMakeWriter {
+    type Writer = FileMakeWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+#[cfg(all(windows, not(debug_assertions)))]
+impl Clone for FileMakeWriter {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,pdm_daemon=debug".into()),
-        )
-        .init();
-
     let args: Vec<String> = std::env::args().collect();
     let config_path = args
         .iter()
@@ -28,6 +51,30 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(config::default_config_path);
     let state_dir = config::state_dir().join("daemon");
+
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "info,pdm_daemon=debug".into())
+    };
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        let _ = std::fs::create_dir_all(&state_dir);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(state_dir.join("pdm-daemon.log"))
+            .unwrap_or_else(|_| std::fs::File::create("NUL").expect("null file"));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_writer(FileMakeWriter(std::sync::Arc::new(std::sync::Mutex::new(file))))
+            .init();
+    }
+    #[cfg(not(all(windows, not(debug_assertions))))]
+    {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .init();
+    }
 
     let cfg = ClientConfig::load(&config_path)?;
     if !cfg.is_configured() {

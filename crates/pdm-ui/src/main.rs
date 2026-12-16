@@ -1,5 +1,7 @@
 //! Midnight PDM desktop UI (egui). Talks to pdm-daemon over local IPC only.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use eframe::egui;
 use pdm_ipc::proto::*;
 use std::path::PathBuf;
@@ -194,6 +196,13 @@ struct PdmApp {
     wiz_authed: bool,
     wiz_busy: bool,
     last_refresh: std::time::Instant,
+    /// Throttle for auto-spawning pdm-daemon when it isn't running.
+    last_daemon_spawn: std::time::Instant,
+    daemon_seen: bool,
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
+    #[cfg(windows)]
+    force_quit: bool,
 }
 
 impl PdmApp {
@@ -238,6 +247,12 @@ impl PdmApp {
             wiz_authed: configured,
             wiz_busy: false,
             last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(60),
+            last_daemon_spawn: std::time::Instant::now() - std::time::Duration::from_secs(60),
+            daemon_seen: false,
+            #[cfg(windows)]
+            tray: tray::Tray::new(),
+            #[cfg(windows)]
+            force_quit: false,
         };
         app.refresh_all();
         app
@@ -253,7 +268,10 @@ impl PdmApp {
         while let Ok(msg) = self.inbox.try_recv() {
             match msg {
                 UiMsg::Statuses(v) => self.statuses = v,
-                UiMsg::DaemonStatus(s) => self.daemon = Some(s),
+                UiMsg::DaemonStatus(s) => {
+                    self.daemon_seen = s.running;
+                    self.daemon = Some(s);
+                }
                 UiMsg::LockResult(b) => {
                     let granted = b.results.iter().filter(|r| matches!(r.status, LockStatus::Granted | LockStatus::Released)).count();
                     let conflicts = b.results.iter().filter(|r| matches!(r.status, LockStatus::Conflict)).count();
@@ -302,6 +320,9 @@ impl PdmApp {
                 UiMsg::Error(e) => {
                     self.wiz_busy = false;
                     self.status_msg = format!("error: {e}");
+                    if e.contains("reach") || e.contains("not running") || e.contains("daemon") {
+                        self.maybe_spawn_daemon();
+                    }
                 }
             }
         }
@@ -437,11 +458,76 @@ impl PdmApp {
     fn selected_vault_id(&self) -> Option<String> {
         self.wiz_vaults.get(self.wiz_vault_sel).map(|(id, _)| id.clone())
     }
+
+    /// Windows: drain tray menu/click events.
+    #[cfg(windows)]
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        use tray_icon::menu::MenuEvent;
+        use tray_icon::TrayIconEvent;
+
+        let show = |ctx: &egui::Context| {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        };
+        for ev in MenuEvent::receiver().try_iter() {
+            if ev.id == "open" {
+                show(ctx);
+            } else if ev.id == "quit" {
+                self.force_quit = true;
+                std::process::exit(0);
+            }
+        }
+        for ev in TrayIconEvent::receiver().try_iter() {
+            if matches!(ev, TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }) {
+                show(ctx);
+            }
+        }
+    }
+
+    /// Spawn pdm-daemon next to this exe if it isn't running (throttled).
+    /// Covers fresh installs where nothing has launched the daemon yet.
+    fn maybe_spawn_daemon(&mut self) {
+        if self.daemon_seen || self.last_daemon_spawn.elapsed() < std::time::Duration::from_secs(15) {
+            return;
+        }
+        self.last_daemon_spawn = std::time::Instant::now();
+        let name = if cfg!(windows) { "pdm-daemon.exe" } else { "pdm-daemon" };
+        let Some(exe) = std::env::current_exe().ok().map(|p| p.with_file_name(name)) else {
+            return;
+        };
+        if !exe.exists() {
+            return;
+        }
+        let mut cmd = std::process::Command::new(exe);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        match cmd.spawn() {
+            Ok(_) => {
+                self.status_msg = "starting pdm-daemon…".into();
+            }
+            Err(e) => self.status_msg = format!("daemon start failed: {e}"),
+        }
+    }
 }
 
 impl eframe::App for PdmApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
+        #[cfg(windows)]
+        self.poll_tray(ctx);
+        // Close button hides to tray instead of quitting (Windows).
+        #[cfg(windows)]
+        if !self.force_quit && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         if self.last_refresh.elapsed() > std::time::Duration::from_secs(10) {
             self.refresh_all();
         }
@@ -767,6 +853,42 @@ impl eframe::App for PdmApp {
             if close_clicked {
                 self.show_wizard = false;
             }
+        }
+    }
+}
+
+// ---------- system tray (Windows) ----------
+
+#[cfg(windows)]
+mod tray {
+    use tray_icon::menu::{Menu, MenuItem};
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+    /// Keeps the tray icon alive for the app's lifetime.
+    pub struct Tray {
+        _icon: TrayIcon,
+    }
+
+    impl Tray {
+        pub fn new() -> Option<Self> {
+            let png = include_bytes!("../../../assets/midnight-pdm.png");
+            let img = image::load_from_memory(png).ok()?.to_rgba8();
+            let (w, h) = img.dimensions();
+            let icon = Icon::from_rgba(img.into_raw(), w, h).ok()?;
+
+            let menu = Menu::new();
+            let open = MenuItem::with_id("open", "Open Midnight PDM", true, None);
+            let quit = MenuItem::with_id("quit", "Quit", true, None);
+            let _ = menu.append(&open);
+            let _ = menu.append(&quit);
+
+            let icon = TrayIconBuilder::new()
+                .with_menu(Box::new(menu))
+                .with_tooltip("Midnight PDM")
+                .with_icon(icon)
+                .build()
+                .ok()?;
+            Some(Self { _icon: icon })
         }
     }
 }
