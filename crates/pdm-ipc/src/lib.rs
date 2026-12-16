@@ -8,4 +8,4 @@ pub mod proto;
 pub mod transport;
 
 pub use proto::*;
-pub use transport::{bind, call, connect, request, serve_responder, socket_display, socket_name};
+pub use transport::{bind, call, connect, request, serve_responder, socket_display, socket_name, socket_path};
