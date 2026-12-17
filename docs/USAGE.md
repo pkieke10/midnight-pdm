@@ -59,6 +59,13 @@ Paths are **vault-relative** with forward slashes, e.g.
 - Select a file → **Lock / Unlock / History** buttons; history popup offers
   per-version **Restore**.
 - **Setup** button re-opens the configuration wizard.
+- **Check for Updates** queries the server (`GET /api/v1/update/latest`,
+  proxied from GitHub Releases, ~5 min cache) and offers a one-click
+  download + install. The updater downloads the platform package, swaps
+  the binaries next to the running exe once the app exits, restarts
+  `pdm-daemon`, and relaunches `pdm-ui`. The GitHub repo is configured
+  server-side via `PDM_UPDATE_REPO` (default `pkieke10/midnight-pdm`;
+  empty disables the endpoint).
 
 ## Dolphin plugin (KDE)
 

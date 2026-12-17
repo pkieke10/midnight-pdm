@@ -32,6 +32,11 @@ pub struct ServerConfig {
     pub backup_destination_dir: Option<PathBuf>,
     #[serde(default = "default_retain")]
     pub retain_snapshots: usize,
+
+    /// GitHub repo ("owner/name") used by /api/v1/update/latest. Empty disables.
+    /// Env override: PDM_UPDATE_REPO.
+    #[serde(default)]
+    pub update_github_repo: String,
 }
 
 fn default_bind() -> String {
@@ -177,6 +182,8 @@ pub fn load(path: Option<&str>) -> anyhow::Result<ServerConfig> {
             .as_ref()
             .and_then(|b| b.retain_snapshots)
             .unwrap_or_else(default_retain),
+        update_github_repo: std::env::var("PDM_UPDATE_REPO")
+            .unwrap_or_else(|_| "pkieke10/midnight-pdm".into()),
     })
 }
 

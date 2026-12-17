@@ -19,8 +19,13 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 blake3.workspace = true
 zstd.workspace = true
 argon2 = "0.5"
+reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 password-hash = { version = "0.5", features = ["getrandom"] }
 uuid.workspace = true
 toml = "0.8"
 futures = "0.3"
 async-stream = "0.3"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

@@ -2,9 +2,11 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod update;
+
 use eframe::egui;
 use pdm_ipc::proto::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 // ---------- config (mirrors pdm-daemon client.toml) ----------
@@ -80,6 +82,10 @@ enum UiMsg {
     Vaults(Vec<(String, String)>),
     /// Wizard: new vault created server-side.
     VaultCreated { id: String, name: String },
+    /// Update check response from /api/v1/update/latest.
+    UpdateCheck(serde_json::Value),
+    /// Update package downloaded to a temp file.
+    UpdateFile { path: PathBuf, tag: String },
     Error(String),
 }
 
@@ -203,6 +209,10 @@ struct PdmApp {
     tray: Option<tray::Tray>,
     #[cfg(windows)]
     force_quit: bool,
+    // auto-updater
+    update_info: Option<update::UpdateInfo>,
+    update_dl: Option<(String, String)>, // (asset url, tag)
+    update_msg: String,
 }
 
 impl PdmApp {
@@ -253,6 +263,9 @@ impl PdmApp {
             tray: tray::Tray::new(),
             #[cfg(windows)]
             force_quit: false,
+            update_info: None,
+            update_dl: None,
+            update_msg: String::new(),
         };
         app.refresh_all();
         app
@@ -312,6 +325,19 @@ impl PdmApp {
                     self.wiz_vault_sel = self.wiz_vaults.len() - 1;
                     self.wiz_busy = false;
                     self.status_msg = format!("vault '{name}' created");
+                }
+                UiMsg::UpdateCheck(v) => {
+                    match update::parse_check(&v) {
+                        Some(info) if update::is_newer(&info.tag, env!("CARGO_PKG_VERSION")) => {
+                            self.update_info = Some(info);
+                            self.update_msg = "update available".into();
+                        }
+                        Some(_) => self.update_msg = "up to date".into(),
+                        None => self.update_msg = "update check failed".into(),
+                    }
+                }
+                UiMsg::UpdateFile { path, tag } => {
+                    self.apply_update(&path, &tag);
                 }
                 UiMsg::OpResult(r) => {
                     self.status_msg = if r.ok { r.message.clone() } else { format!("error: {}", r.message) };
@@ -485,6 +511,88 @@ impl PdmApp {
         }
     }
 
+    // ---------- auto-updater ----------
+
+    fn check_updates(&mut self) {
+        let server = self.cfg.server_url.trim_end_matches('/').to_string();
+        let token = self.cfg.token.clone();
+        if server.is_empty() || token.is_empty() {
+            self.update_msg = "not configured".into();
+            return;
+        }
+        self.update_msg = "checking…".into();
+        let tx = self.inbox_tx.clone();
+        spawn_http(tx, move || {
+            match api_json(
+                "GET",
+                &format!("{server}/api/v1/update/latest"),
+                Some(&token),
+                None,
+            ) {
+                Ok(v) => UiMsg::UpdateCheck(v),
+                Err(e) => UiMsg::Error(format!("update check: {e}")),
+            }
+        });
+    }
+
+    /// Download the platform package, then apply_update() takes over.
+    fn start_update_download(&mut self) {
+        let Some((url, tag)) = self.update_dl.clone() else {
+            return;
+        };
+        self.update_msg = format!("downloading {tag}…");
+        let tx = self.inbox_tx.clone();
+        let fname = if cfg!(windows) { "pdm-update.zip" } else { "pdm-update.tar.gz" };
+        let dest = std::env::temp_dir().join(format!("pdm-{}", std::process::id())).join(fname);
+        let dest2 = dest.clone();
+        spawn_http(tx, move || {
+            let r = (|| -> Result<PathBuf, String> {
+                if let Some(p) = dest2.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                }
+                update::download(&url, &dest2).map_err(|e| e.to_string())?;
+                Ok(dest2.clone())
+            })();
+            match r {
+                Ok(p) => UiMsg::UpdateFile { path: p, tag },
+                Err(e) => UiMsg::Error(format!("download: {e}")),
+            }
+        });
+    }
+
+    /// Package downloaded: write apply script, spawn it, and exit so the
+    /// script can replace our binaries and relaunch everything.
+    fn apply_update(&mut self, pkg: &Path, tag: &str) {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.update_msg = format!("update failed: {e}");
+                return;
+            }
+        };
+        let Some(exe_dir) = exe.parent().map(|p| p.to_path_buf()) else {
+            self.update_msg = "update failed: no exe dir".into();
+            return;
+        };
+        let work = std::env::temp_dir()
+            .join(format!("pdm-{}", std::process::id()))
+            .join("apply");
+        let pid = std::process::id();
+        match update::write_apply_script(pkg, &work, &exe_dir, pid)
+            .and_then(|s| update::spawn_apply(&s).map(|_| s))
+        {
+            Ok(_) => {
+                self.update_msg = format!("installing {tag} — restarting…");
+                // give the UI a moment to paint, then exit for the swap
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    std::process::exit(0);
+                });
+            }
+            Err(e) => self.update_msg = format!("update failed: {e}"),
+        }
+    }
+
     /// Spawn pdm-daemon next to this exe if it isn't running (throttled).
     /// Covers fresh installs where nothing has launched the daemon yet.
     fn maybe_spawn_daemon(&mut self) {
@@ -555,6 +663,9 @@ impl eframe::App for PdmApp {
                     }
                     if ui.button("Sync Now").clicked() {
                         self.ipc.call(Request::SyncNow { paths: None });
+                    }
+                    if ui.button("Check for Updates").clicked() {
+                        self.check_updates();
                     }
                 });
             });
@@ -713,6 +824,52 @@ impl eframe::App for PdmApp {
                 }
             }
         });
+
+        // ---------- update dialog ----------
+        let upd_tag = self.update_info.as_ref().map(|i| i.tag.clone());
+        let upd_url = self.update_info.as_ref().map(|i| i.url.clone()).unwrap_or_default();
+        let upd_asset = self
+            .update_info
+            .as_ref()
+            .and_then(|i| update::pick_asset(i))
+            .map(|a| a.url.clone());
+        if upd_tag.is_some() || !self.update_msg.is_empty() {
+            egui::Window::new("Software Update")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 60.0])
+                .show(ctx, |ui| {
+                    if let Some(tag) = &upd_tag {
+                        ui.label(format!(
+                            "Version {tag} is available (you have {})",
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                        if !upd_url.is_empty() {
+                            ui.hyperlink_to("release notes", upd_url.as_str());
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if self.update_dl.is_none() && ui.button("Download & Install").clicked() {
+                                if let Some(u) = upd_asset.clone() {
+                                    self.update_dl = Some((u, tag.clone()));
+                                }
+                                self.start_update_download();
+                            }
+                            if self.update_dl.is_some() {
+                                ui.spinner();
+                            }
+                            if ui.button("Later").clicked() {
+                                self.update_info = None;
+                                self.update_dl = None;
+                                self.update_msg.clear();
+                            }
+                        });
+                    }
+                    if !self.update_msg.is_empty() {
+                        ui.add_space(4.0);
+                        ui.weak(&self.update_msg);
+                    }
+                });
+        }
 
         // ---------- setup wizard ----------
         if self.show_wizard {

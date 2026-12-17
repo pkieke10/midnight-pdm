@@ -141,3 +141,61 @@ pub enum IpcError {
     #[error("daemon is not running")]
     NotRunning,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_roundtrip_all_variants() {
+        let reqs = vec![
+            Request::GetFileStatuses { paths: vec!["a.txt".into()] },
+            Request::GetAllStatuses,
+            Request::LockFiles { paths: vec!["a".into(), "b/c".into()], ttl_secs: Some(60) },
+            Request::UnlockFiles { paths: vec!["a".into()], commit_if_dirty: true },
+            Request::SyncNow { paths: None },
+            Request::ForceUnlock { path: "p".into(), reason: "r".into() },
+            Request::GetVersionHistory { path: "p".into() },
+            Request::RestoreVersion { path: "p".into(), version: 3 },
+            Request::GetDaemonStatus,
+            Request::ReloadConfig,
+            Request::Shutdown,
+        ];
+        for req in reqs {
+            let json = serde_json::to_string(&req).unwrap();
+            let back: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn response_roundtrip() {
+        let resps = vec![
+            Response::Ack,
+            Response::FileStatuses(vec![FileStatusDto {
+                path: "a".into(),
+                sync_state: SyncState::Synced,
+                version: 1,
+                locked_by_user: None,
+                locked_by_device: None,
+                lock_expires_at: None,
+                is_locked_by_me: false,
+                last_error: None,
+            }]),
+            Response::DaemonStatus(DaemonStatusDto {
+                running: true,
+                vault_path: Some("/v".into()),
+                server_url: Some("http://x".into()),
+                username: Some("u".into()),
+                device_id: Some("d".into()),
+                pending_actions: 0,
+            }),
+            Response::OperationResult(OperationResult { ok: true, message: "m".into() }),
+        ];
+        for resp in resps {
+            let json = serde_json::to_string(&resp).unwrap();
+            let back: Response = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
+    }
+}

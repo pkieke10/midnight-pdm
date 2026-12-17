@@ -28,6 +28,8 @@ pub struct AppState {
     pub config: Arc<ServerConfig>,
     /// Vault-scoped invalidation events for SSE clients.
     pub events: broadcast::Sender<String>,
+    /// Short-lived cache for the GitHub latest-release proxy.
+    pub update_cache: Arc<std::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>>,
 }
 
 pub fn token_hash(token: &str) -> String {
@@ -925,6 +927,58 @@ async fn web_logo_png() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/png")], include_bytes!("../../../assets/midnight-pdm-256.png"))
 }
 
+// ---------- update check (GitHub releases proxy) ----------
+
+/// Latest GitHub release for the configured repo, cached ~5 minutes.
+/// Returns { tag, url, published_at, assets: [{name, url, size}] }.
+pub async fn update_latest(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let repo = state.config.update_github_repo.trim().to_string();
+    if repo.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "update checks disabled".into()));
+    }
+    {
+        let cache = state.update_cache.lock().unwrap();
+        if let Some((ts, v)) = cache.as_ref() {
+            if ts.elapsed() < std::time::Duration::from_secs(300) {
+                return Ok(Json(v.clone()));
+            }
+        }
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("midnight-pdm-server")
+        .build()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let resp = client
+        .get(&url)
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("github: {e}")))?;
+    if !resp.status().is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("github returned {}", resp.status()),
+        ));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("github json: {e}")))?;
+    let out = serde_json::json!({
+        "tag": body.get("tag_name").cloned().unwrap_or_default(),
+        "url": body.get("html_url").cloned().unwrap_or_default(),
+        "published_at": body.get("published_at").cloned().unwrap_or_default(),
+        "assets": body.get("assets").cloned().unwrap_or_default(),
+    });
+    *state.update_cache.lock().unwrap() = Some((std::time::Instant::now(), out.clone()));
+    Ok(Json(out))
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(web_index))
@@ -936,6 +990,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/set_password", post(set_password))
         .route("/api/v1/auth/session", post(create_session_token))
+        .route("/api/v1/update/latest", get(update_latest))
         .route("/api/v1/vaults", get(list_vaults).post(create_vault))
         .route("/api/v1/admin/users", get(list_users).post(create_user))
         .route("/api/v1/chunks/missing", post(missing_chunks))

@@ -1,8 +1,4 @@
-mod api;
-mod backup;
-mod blobs;
-mod config;
-mod db;
+use pdm_server::{api, backup, blobs, config, db};
 
 use anyhow::Result;
 use std::sync::Arc;
@@ -81,6 +77,7 @@ async fn main() -> Result<()> {
         manifests,
         config: Arc::new(cfg.clone()),
         events,
+        update_cache: Arc::new(std::sync::Mutex::new(None)),
     };
 
     // Lock lease sweeper.
