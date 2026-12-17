@@ -113,9 +113,16 @@ Never synced: `~$*` (SolidWorks temp locks), `*.tmp`, `*.swp`, `*.bak`,
 
 ## Server administration
 
-**Web UI:** open `http://<server>:8443/` — sign in with username+password (or
+**Web UI:** open `http://<server>:8443/ui` — sign in with username+password (or
 API token) to manage vaults, users, locks, and your password. Vaults created
 there are the source of truth; clients reference them by vault ID.
+
+The Files tab lists every file in a vault with its version, update time, and
+deleted flag. Row actions let you **download** any version
+(`GET /api/v1/files/download?vault_id=…&path=…&version=…`), **preview** text
+files up to 1 MiB inline (`/api/v1/files/preview`), and browse **version
+history** with per-version downloads. The UI live-refreshes via the SSE
+change stream — no manual reload needed.
 
 ```bash
 # list users / vaults / locks (admin token)

@@ -25,7 +25,10 @@ fn read_frame(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
     r.read_exact(&mut len_buf)?;
     let len = u32::from_le_bytes(len_buf);
     if len > 64 * 1024 * 1024 {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
     }
     let mut buf = vec![0u8; len as usize];
     r.read_exact(&mut buf)?;
@@ -33,42 +36,44 @@ fn read_frame(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
 }
 
 /// Accept loop for one bound listener. Runs until the listener errors out.
-fn serve(listener: interprocess::local_socket::Listener, daemon: Arc<Daemon>, handle: tokio::runtime::Handle) {
+fn serve(
+    listener: interprocess::local_socket::Listener,
+    daemon: Arc<Daemon>,
+    handle: tokio::runtime::Handle,
+) {
     use interprocess::local_socket::traits::ListenerExt;
     for conn in listener.incoming() {
         match conn {
             Ok(mut stream) => {
                 let daemon = daemon.clone();
                 let handle = handle.clone();
-                std::thread::spawn(move || {
-                    loop {
-                        let frame = match read_frame(&mut stream) {
-                            Ok(f) => f,
-                            Err(_) => break,
-                        };
-                        let req: Request = match serde_json::from_slice(&frame) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                tracing::warn!("bad ipc request: {e}");
-                                break;
-                            }
-                        };
-                        let is_shutdown = matches!(req, Request::Shutdown);
-                        let resp = handle.block_on(async { daemon.handle_request(&req).await });
-                        let payload = match serde_json::to_vec(&resp) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                tracing::warn!("ipc response serialize failed: {e}");
-                                break;
-                            }
-                        };
-                        if write_frame(&mut stream, &payload).is_err() {
+                std::thread::spawn(move || loop {
+                    let frame = match read_frame(&mut stream) {
+                        Ok(f) => f,
+                        Err(_) => break,
+                    };
+                    let req: Request = match serde_json::from_slice(&frame) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::warn!("bad ipc request: {e}");
                             break;
                         }
-                        if is_shutdown {
-                            tracing::info!("shutdown requested via ipc");
-                            std::process::exit(0);
+                    };
+                    let is_shutdown = matches!(req, Request::Shutdown);
+                    let resp = handle.block_on(async { daemon.handle_request(&req).await });
+                    let payload = match serde_json::to_vec(&resp) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::warn!("ipc response serialize failed: {e}");
+                            break;
                         }
+                    };
+                    if write_frame(&mut stream, &payload).is_err() {
+                        break;
+                    }
+                    if is_shutdown {
+                        tracing::info!("shutdown requested via ipc");
+                        std::process::exit(0);
                     }
                 });
             }

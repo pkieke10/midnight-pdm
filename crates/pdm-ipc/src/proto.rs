@@ -70,10 +70,16 @@ pub struct OperationResult {
 
 impl OperationResult {
     pub fn ok(msg: impl Into<String>) -> Self {
-        Self { ok: true, message: msg.into() }
+        Self {
+            ok: true,
+            message: msg.into(),
+        }
     }
     pub fn err(msg: impl Into<String>) -> Self {
-        Self { ok: false, message: msg.into() }
+        Self {
+            ok: false,
+            message: msg.into(),
+        }
     }
 }
 
@@ -102,14 +108,32 @@ pub struct DaemonStatusDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Request {
-    GetFileStatuses { paths: Vec<String> },
+    GetFileStatuses {
+        paths: Vec<String>,
+    },
     GetAllStatuses,
-    LockFiles { paths: Vec<String>, ttl_secs: Option<u64> },
-    UnlockFiles { paths: Vec<String>, commit_if_dirty: bool },
-    SyncNow { paths: Option<Vec<String>> },
-    ForceUnlock { path: String, reason: String },
-    GetVersionHistory { path: String },
-    RestoreVersion { path: String, version: u64 },
+    LockFiles {
+        paths: Vec<String>,
+        ttl_secs: Option<u64>,
+    },
+    UnlockFiles {
+        paths: Vec<String>,
+        commit_if_dirty: bool,
+    },
+    SyncNow {
+        paths: Option<Vec<String>>,
+    },
+    ForceUnlock {
+        path: String,
+        reason: String,
+    },
+    GetVersionHistory {
+        path: String,
+    },
+    RestoreVersion {
+        path: String,
+        version: u64,
+    },
     GetDaemonStatus,
     /// Reload client.toml and restart the daemon process (applies new settings).
     ReloadConfig,
@@ -149,14 +173,28 @@ mod tests {
     #[test]
     fn request_roundtrip_all_variants() {
         let reqs = vec![
-            Request::GetFileStatuses { paths: vec!["a.txt".into()] },
+            Request::GetFileStatuses {
+                paths: vec!["a.txt".into()],
+            },
             Request::GetAllStatuses,
-            Request::LockFiles { paths: vec!["a".into(), "b/c".into()], ttl_secs: Some(60) },
-            Request::UnlockFiles { paths: vec!["a".into()], commit_if_dirty: true },
+            Request::LockFiles {
+                paths: vec!["a".into(), "b/c".into()],
+                ttl_secs: Some(60),
+            },
+            Request::UnlockFiles {
+                paths: vec!["a".into()],
+                commit_if_dirty: true,
+            },
             Request::SyncNow { paths: None },
-            Request::ForceUnlock { path: "p".into(), reason: "r".into() },
+            Request::ForceUnlock {
+                path: "p".into(),
+                reason: "r".into(),
+            },
             Request::GetVersionHistory { path: "p".into() },
-            Request::RestoreVersion { path: "p".into(), version: 3 },
+            Request::RestoreVersion {
+                path: "p".into(),
+                version: 3,
+            },
             Request::GetDaemonStatus,
             Request::ReloadConfig,
             Request::Shutdown,
@@ -190,7 +228,10 @@ mod tests {
                 device_id: Some("d".into()),
                 pending_actions: 0,
             }),
-            Response::OperationResult(OperationResult { ok: true, message: "m".into() }),
+            Response::OperationResult(OperationResult {
+                ok: true,
+                message: "m".into(),
+            }),
         ];
         for resp in resps {
             let json = serde_json::to_string(&resp).unwrap();

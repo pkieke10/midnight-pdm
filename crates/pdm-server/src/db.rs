@@ -258,7 +258,13 @@ impl Db {
             "SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ?1 AND s.expires_at > ?2",
             params![token_hash, now()],
-            |r| Ok(User { id: r.get(0)?, username: r.get(1)?, role: r.get(2)? }),
+            |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    role: r.get(2)?,
+                })
+            },
         )
         .optional()
         .map_err(Into::into)
@@ -269,7 +275,13 @@ impl Db {
         conn.query_row(
             "SELECT id, username, role FROM users WHERE token_hash = ?1",
             params![token_hash],
-            |r| Ok(User { id: r.get(0)?, username: r.get(1)?, role: r.get(2)? }),
+            |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    role: r.get(2)?,
+                })
+            },
         )
         .optional()
         .map_err(Into::into)
@@ -280,7 +292,13 @@ impl Db {
         conn.query_row(
             "SELECT id, username, role FROM users WHERE username = ?1",
             params![username],
-            |r| Ok(User { id: r.get(0)?, username: r.get(1)?, role: r.get(2)? }),
+            |r| {
+                Ok(User {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    role: r.get(2)?,
+                })
+            },
         )
         .optional()
         .map_err(Into::into)
@@ -291,7 +309,11 @@ impl Db {
         let mut stmt = conn.prepare("SELECT id, username, role FROM users ORDER BY username")?;
         let rows = stmt
             .query_map([], |r| {
-                Ok(User { id: r.get(0)?, username: r.get(1)?, role: r.get(2)? })
+                Ok(User {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    role: r.get(2)?,
+                })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
@@ -318,7 +340,12 @@ impl Db {
         conn.query_row(
             "SELECT id, name FROM vaults WHERE id = ?1 OR name = ?1",
             params![id],
-            |r| Ok(Vault { id: r.get(0)?, name: r.get(1)? }),
+            |r| {
+                Ok(Vault {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            },
         )
         .optional()
         .map_err(Into::into)
@@ -328,7 +355,12 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT id, name FROM vaults ORDER BY name")?;
         let rows = stmt
-            .query_map([], |r| Ok(Vault { id: r.get(0)?, name: r.get(1)? }))?
+            .query_map([], |r| {
+                Ok(Vault {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -419,9 +451,13 @@ impl Db {
         )?;
 
         // Keep parent linkage discoverable via change payload.
-        let mut payload: serde_json::Value = serde_json::from_str(event_payload).unwrap_or(serde_json::json!({}));
+        let mut payload: serde_json::Value =
+            serde_json::from_str(event_payload).unwrap_or(serde_json::json!({}));
         if let serde_json::Value::Object(ref mut m) = payload {
-            m.insert("parent_manifest_hash".into(), serde_json::json!(parent_manifest.unwrap_or_default()));
+            m.insert(
+                "parent_manifest_hash".into(),
+                serde_json::json!(parent_manifest.unwrap_or_default()),
+            );
             m.insert("version".into(), serde_json::json!(new_version));
         }
         tx.execute(
@@ -473,7 +509,12 @@ impl Db {
         Ok(rows)
     }
 
-    pub fn get_version(&self, vault_id: &str, rel_path: &str, version: i64) -> Result<Option<VersionRow>> {
+    pub fn get_version(
+        &self,
+        vault_id: &str,
+        rel_path: &str,
+        version: i64,
+    ) -> Result<Option<VersionRow>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT version, manifest_hash, file_size, file_hash, author_user_id, device_id, comment, created_at
@@ -539,7 +580,11 @@ impl Db {
                         "UPDATE locks SET heartbeat_at=?1, expires_at=?2 WHERE vault_id=?3 AND rel_path=?4",
                         params![now, new_exp, vault_id, rel_path],
                     )?;
-                    let refreshed = LockRow { heartbeat_at: now, expires_at: new_exp, ..lock };
+                    let refreshed = LockRow {
+                        heartbeat_at: now,
+                        expires_at: new_exp,
+                        ..lock
+                    };
                     tx.execute(
                         "INSERT INTO change_log (vault_id, rel_path, event_type, payload_json, created_at) VALUES (?1,?2,'LOCK_ACQUIRED',?3,?4)",
                         params![vault_id, rel_path, serde_json::json!({"owner": username, "expires_at": new_exp}).to_string(), now],
@@ -585,7 +630,12 @@ impl Db {
 
     /// Release locks owned by `user_id` on the given paths.
     /// Returns paths actually released.
-    pub fn release_locks(&self, vault_id: &str, paths: &[String], user_id: &str) -> Result<Vec<String>> {
+    pub fn release_locks(
+        &self,
+        vault_id: &str,
+        paths: &[String],
+        user_id: &str,
+    ) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
         let mut released = Vec::new();
@@ -625,7 +675,14 @@ impl Db {
     }
 
     /// Heartbeat: extend leases for paths locked by this user/device.
-    pub fn heartbeat(&self, vault_id: &str, paths: &[String], user_id: &str, device_id: &str, ttl_secs: i64) -> Result<usize> {
+    pub fn heartbeat(
+        &self,
+        vault_id: &str,
+        paths: &[String],
+        user_id: &str,
+        device_id: &str,
+        ttl_secs: i64,
+    ) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let now = now();
         let new_exp = now + ttl_secs;
@@ -670,10 +727,14 @@ impl Db {
         Ok(rows)
     }
 
-    /// Remove all expired locks; returns count removed. Used by sweeper.
-    pub fn sweep_expired_locks(&self) -> Result<usize> {
+    /// Remove all expired locks and sessions; returns count removed.
+    pub fn sweep_expired(&self) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute("DELETE FROM locks WHERE expires_at <= ?1", params![now()])?;
+        conn.execute(
+            "DELETE FROM sessions WHERE expires_at <= ?1",
+            params![now()],
+        )?;
         Ok(n)
     }
 
@@ -681,11 +742,14 @@ impl Db {
 
     pub fn chunk_exists(&self, hash: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row(
-            "SELECT 1 FROM chunks WHERE chunk_hash=?1",
-            params![hash],
-            |_| Ok(()),
-        ).optional()?.is_some())
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM chunks WHERE chunk_hash=?1",
+                params![hash],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn missing_chunks(&self, hashes: &[String]) -> Result<Vec<String>> {
@@ -711,7 +775,14 @@ impl Db {
         Ok(out)
     }
 
-    pub fn put_chunk(&self, hash: &str, raw_size: i64, stored_size: i64, codec: &str, storage_key: &str) -> Result<()> {
+    pub fn put_chunk(
+        &self,
+        hash: &str,
+        raw_size: i64,
+        stored_size: i64,
+        codec: &str,
+        storage_key: &str,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO chunks (chunk_hash, raw_size, stored_size, codec, storage_key, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -739,7 +810,12 @@ impl Db {
 
     // ---- change log ----
 
-    pub fn changes_since(&self, vault_id: &str, since_seq: i64, limit: i64) -> Result<Vec<ChangeRow>> {
+    pub fn changes_since(
+        &self,
+        vault_id: &str,
+        since_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<ChangeRow>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT seq, vault_id, rel_path, event_type, payload_json, created_at

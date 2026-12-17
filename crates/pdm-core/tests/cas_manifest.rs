@@ -71,7 +71,8 @@ fn chunk_compress_store_assemble_roundtrip() {
         comment: String::new(),
     };
     let mhash = manifest.manifest_hash().unwrap();
-    cas.put_manifest(&mhash, &manifest.canonical_json().unwrap()).unwrap();
+    cas.put_manifest(&mhash, &manifest.canonical_json().unwrap())
+        .unwrap();
 
     // Assemble via CAS with per-chunk codec detection + hash verification.
     let assembled = assemble_and_verify(&cas, &manifest).unwrap();

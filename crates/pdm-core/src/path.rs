@@ -3,7 +3,9 @@ use std::path::{Component, Path, PathBuf};
 
 /// Vault-relative path, always stored with forward slashes.
 /// e.g. `Assemblies/Chassis/UpperArm.sldasm`
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(transparent)]
 pub struct RelPath(String);
 
@@ -158,7 +160,10 @@ mod tests {
     #[test]
     fn suffix_insert() {
         let p = RelPath::new("a/b.sldprt").unwrap();
-        assert_eq!(p.with_inserted_suffix(".conflict-u-1").as_str(), "a/b.conflict-u-1.sldprt");
+        assert_eq!(
+            p.with_inserted_suffix(".conflict-u-1").as_str(),
+            "a/b.conflict-u-1.sldprt"
+        );
         let noext = RelPath::new("a/README").unwrap();
         assert_eq!(noext.with_inserted_suffix(".bak").as_str(), "a/README.bak");
     }

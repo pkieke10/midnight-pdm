@@ -4,8 +4,8 @@
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use pdm_server::api::{self, AppState};
-use pdm_server::db::Db;
 use pdm_server::blobs::{BlobStore, LocalBlobStore, ManifestStore};
+use pdm_server::db::Db;
 use std::sync::Arc;
 
 struct TestApp {
@@ -45,8 +45,13 @@ fn test_app() -> TestApp {
         config: cfg,
         events,
         update_cache: Arc::new(std::sync::Mutex::new(None)),
+        login_guard: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
-    TestApp { router: api::router(state), db, _tmp: tmp }
+    TestApp {
+        router: api::router(state),
+        db,
+        _tmp: tmp,
+    }
 }
 
 /// Admin user with known API token for tests.
@@ -84,9 +89,13 @@ async fn call(
         None => Vec::new(),
     };
     let req = b.body(Body::from(bytes)).unwrap();
-    let resp = tower::ServiceExt::oneshot(app.router.clone(), req).await.unwrap();
+    let resp = tower::ServiceExt::oneshot(app.router.clone(), req)
+        .await
+        .unwrap();
     let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     (status, json)
 }
@@ -99,9 +108,15 @@ async fn ping_and_web_ui() {
     let (s, _) = call(&app, Method::GET, "/api/v1/ping", None, None).await;
     assert_eq!(s, StatusCode::OK);
     let (s, _) = call(&app, Method::GET, "/", None, None).await;
+    assert!(s.is_redirection());
+    let (s, _) = call(&app, Method::GET, "/ui", None, None).await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = call(&app, Method::GET, "/ui/app.js", None, None).await;
+    // SPA fallback: extensionless client route serves index.html
+    let (s, _) = call(&app, Method::GET, "/ui/vaults", None, None).await;
     assert_eq!(s, StatusCode::OK);
+    // missing asset -> 404
+    let (s, _) = call(&app, Method::GET, "/ui/nope.js", None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
 // ---------- auth ----------
@@ -181,7 +196,14 @@ async fn expired_session_rejected() {
     app.db
         .create_session(&api::token_hash("dead-token"), "admin-id", -10)
         .unwrap();
-    let (s, _) = call(&app, Method::GET, "/api/v1/vaults", Some("dead-token"), None).await;
+    let (s, _) = call(
+        &app,
+        Method::GET,
+        "/api/v1/vaults",
+        Some("dead-token"),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 
@@ -362,7 +384,9 @@ async fn put_chunk_raw(app: &TestApp, token: &str, content: &[u8]) -> String {
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::from(content.to_vec()))
         .unwrap();
-    let resp = tower::ServiceExt::oneshot(app.router.clone(), req).await.unwrap();
+    let resp = tower::ServiceExt::oneshot(app.router.clone(), req)
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
     hash
 }
@@ -389,9 +413,13 @@ async fn chunk_upload_verify_and_fetch() {
         .header(header::AUTHORIZATION, format!("Bearer {admin}"))
         .body(Body::empty())
         .unwrap();
-    let resp = tower::ServiceExt::oneshot(app.router.clone(), req).await.unwrap();
+    let resp = tower::ServiceExt::oneshot(app.router.clone(), req)
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     assert_eq!(&bytes[..], &content[..]);
 }
 
@@ -406,7 +434,9 @@ async fn chunk_hash_mismatch_rejected() {
         .header(header::AUTHORIZATION, format!("Bearer {admin}"))
         .body(Body::from(b"data".to_vec()))
         .unwrap();
-    let resp = tower::ServiceExt::oneshot(app.router.clone(), req).await.unwrap();
+    let resp = tower::ServiceExt::oneshot(app.router.clone(), req)
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -610,4 +640,170 @@ async fn readonly_cannot_lock_or_delete() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+// ---------- file download / preview ----------
+
+async fn call_raw(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+) -> (StatusCode, axum::body::Bytes) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let req = b.body(Body::empty()).unwrap();
+    let resp = tower::ServiceExt::oneshot(app.router.clone(), req)
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, bytes)
+}
+
+#[tokio::test]
+async fn download_and_preview_file_version() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let content = b"hello preview text\nline two\n".to_vec();
+    let chunk_hash = put_chunk_raw(&app, &admin, &content).await;
+    let m = sample_manifest("main", "notes/readme.txt", &content, &chunk_hash);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // download latest
+    let (s, body) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/download?vault_id=main&path=notes/readme.txt",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body.as_ref(), content.as_slice());
+
+    // download explicit version
+    let (s, body) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/download?vault_id=main&path=notes/readme.txt&version=1",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body.as_ref(), content.as_slice());
+
+    // preview as text
+    let (s, body) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/preview?vault_id=main&path=notes/readme.txt",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body.as_ref(), content.as_slice());
+
+    // missing file -> 404
+    let (s, _) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/download?vault_id=main&path=nope.txt",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn preview_rejects_binary_and_oversize() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    // binary content (contains NUL)
+    let bin = b"abc\0def".to_vec();
+    let h1 = put_chunk_raw(&app, &admin, &bin).await;
+    let m1 = sample_manifest("main", "data.bin", &bin, &h1);
+    call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m1})),
+    )
+    .await;
+    let (s, _) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/preview?vault_id=main&path=data.bin",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    // but download still works
+    let (s, body) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/download?vault_id=main&path=data.bin",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body.as_ref(), bin.as_slice());
+}
+
+// ---------- validation / hardening ----------
+
+#[tokio::test]
+async fn commit_rejects_unsafe_rel_path() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let content = b"x".to_vec();
+    let h = put_chunk_raw(&app, &admin, &content).await;
+    let m = sample_manifest("main", "../escape.txt", &content, &h);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn password_login_rate_limited() {
+    let app = test_app();
+    seed_admin(&app); // password "admin-password-1"
+    for _ in 0..5 {
+        let (s, _) = call(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(serde_json::json!({"username":"admin","password":"wrong"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({"username":"admin","password":"admin-password-1"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
 }

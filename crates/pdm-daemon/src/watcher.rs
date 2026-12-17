@@ -6,7 +6,8 @@ use pdm_core::path::RelPath;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
 use std::time::{Duration, Instant};
 
 pub enum VaultEvent {
@@ -16,7 +17,6 @@ pub enum VaultEvent {
 
 struct Pending {
     last: Instant,
-    deleted: bool,
 }
 
 /// Spawn the watcher thread. Returns a receiver of debounced vault events.
@@ -66,44 +66,40 @@ pub fn spawn(
         loop {
             // compute sleep until next deadline
             let now = Instant::now();
-            let next_deadline = pending
-                .values()
-                .map(|p| p.last + debounce)
-                .min();
+            let next_deadline = pending.values().map(|p| p.last + debounce).min();
             let wait = match next_deadline {
                 Some(d) if d > now => d - now,
                 Some(_) => Duration::from_millis(0),
                 None => Duration::from_secs(3600),
             };
             match raw_rx.recv_timeout(wait.min(Duration::from_secs(3600))) {
-                Ok((path, deleted)) => {
+                Ok((path, _deleted)) => {
                     if let Some(rel) = RelPath::from_fs_path(&vault2, &path) {
                         if ignore2.is_ignored(rel.as_str()) {
                             continue;
                         }
                         let key = rel.as_str().to_string();
-                        let entry = pending.entry(key).or_insert(Pending {
-                            last: now,
-                            deleted,
-                        });
+                        let entry = pending.entry(key).or_insert(Pending { last: now });
                         entry.last = Instant::now();
-                        // delete wins over modify within the debounce window
-                        entry.deleted = entry.deleted || deleted;
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            // flush due entries
+            // flush due entries — resolve delete-vs-change against the real
+            // filesystem so delete+recreate inside the debounce window isn't
+            // misreported as a delete.
             let now = Instant::now();
-            let due: Vec<(String, bool)> = pending
+            let due: Vec<String> = pending
                 .iter()
                 .filter(|(_, p)| now.duration_since(p.last) >= debounce)
-                .map(|(k, p)| (k.clone(), p.deleted))
+                .map(|(k, _)| k.clone())
                 .collect();
-            for (key, deleted) in due {
+            for key in due {
                 pending.remove(&key);
                 if let Ok(rel) = RelPath::new(&key) {
+                    let fs = rel.to_fs_path(&vault2);
+                    let deleted = !fs.exists();
                     let ev = if deleted {
                         VaultEvent::Deleted(rel)
                     } else {

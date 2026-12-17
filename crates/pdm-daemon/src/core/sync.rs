@@ -1,0 +1,257 @@
+//! Remote-change application + sync orchestration: poll change log,
+//! apply manifests/deletes, sync_now, pending-action retry.
+
+use super::*;
+
+impl Daemon {
+    // ---------- download / apply remote ----------
+
+    /// Apply a server change event to the local vault.
+    pub async fn apply_change(
+        &self,
+        rel_path: &str,
+        event_type: &str,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        let rel = RelPath::new(rel_path)?;
+        match event_type {
+            "UPSERT_VERSION" => {
+                let version = payload.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+                // Skip if we already have this version synced.
+                if let Some(f) = self.state.get_file(rel.as_str())? {
+                    if f.synced_version == version && version > 0 {
+                        return Ok(());
+                    }
+                }
+                let manifest = self.client.manifest(rel.as_str(), version).await?;
+                self.apply_manifest(&rel, &manifest, version).await
+            }
+            "DELETE" => self.apply_delete(&rel).await,
+            "LOCK_ACQUIRED" | "LOCK_RELEASED" => {
+                let _ = self.refresh_lock_state(&rel).await;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) async fn apply_manifest(
+        &self,
+        rel: &RelPath,
+        manifest: &Manifest,
+        version: i64,
+    ) -> Result<()> {
+        let fs = self.fs_path(rel);
+        let existing = self.state.get_file(rel.as_str())?;
+
+        // If local file has uncommitted changes -> preserve as conflict copy.
+        if fs.exists() {
+            if let Some(f) = &existing {
+                let dirty = f.sync_state == "LOCAL_MODIFIED" || f.sync_state == "CONFLICT";
+                let local_differs = f.local_hash.as_deref() != Some(manifest.file_hash.as_str());
+                if dirty && local_differs {
+                    let conflict_rel = rel.with_inserted_suffix(&format!(
+                        ".conflict-{}-{}",
+                        self.cfg.username,
+                        now()
+                    ));
+                    let conflict_fs = conflict_rel.to_fs_path(&self.cfg.vault_path);
+                    if let Some(parent) = conflict_fs.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::copy(&fs, &conflict_fs)?;
+                    self.state.set_sync_state(
+                        rel.as_str(),
+                        "CONFLICT",
+                        Some("local edits preserved as conflict copy"),
+                    )?;
+                    tracing::warn!(path = %rel, conflict = %conflict_rel, "remote update conflicts with local edits");
+                    return Ok(());
+                }
+            }
+        }
+
+        // If local content already matches this manifest, just refresh
+        // bookkeeping — don't rewrite the file (avoids watcher echo loops).
+        if let Some(f) = &existing {
+            if f.local_hash.as_deref() == Some(manifest.file_hash.as_str())
+                && f.synced_version == version
+            {
+                let mh = manifest.manifest_hash()?;
+                let mtime_ns = std::fs::metadata(&fs)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as i64)
+                    .unwrap_or(0);
+                self.state.mark_synced(
+                    rel.as_str(),
+                    version,
+                    &mh,
+                    &manifest.file_hash,
+                    manifest.file_size as i64,
+                    mtime_ns,
+                )?;
+                return Ok(());
+            }
+        }
+
+        // Ensure all chunks available locally (CAS), downloading missing.
+        let hashes: Vec<String> = manifest.chunks.iter().map(|c| c.hash.clone()).collect();
+        let mut missing_local: Vec<String> = hashes
+            .iter()
+            .filter(|h| !self.cas.has_blob(h))
+            .cloned()
+            .collect();
+        missing_local.sort();
+        missing_local.dedup();
+
+        for h in &missing_local {
+            let data = self.client.download_chunk(h).await?;
+            self.cas.put_blob(h, &data)?;
+        }
+
+        // atomic write via sibling temp file (ignored by watcher patterns);
+        // assembled straight to disk — never held wholly in memory.
+        if let Some(parent) = fs.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = fs.with_file_name(format!(
+            ".{}.pdm-tmp-{}",
+            fs.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+            std::process::id()
+        ));
+        pdm_core::cas::assemble_to_file(&self.cas, manifest, &tmp)
+            .context("assembling file from chunks")?;
+        std::fs::rename(&tmp, &fs)?;
+
+        // update mtime/hash bookkeeping
+        let mtime_ns = std::fs::metadata(&fs)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        let mh = manifest.manifest_hash()?;
+        self.state.mark_synced(
+            rel.as_str(),
+            version,
+            &mh,
+            &manifest.file_hash,
+            manifest.file_size as i64,
+            mtime_ns,
+        )?;
+        tracing::info!(path = %rel, version, "applied remote version");
+        Ok(())
+    }
+
+    pub(crate) async fn apply_delete(&self, rel: &RelPath) -> Result<()> {
+        let fs = self.fs_path(rel);
+        let existing = self.state.get_file(rel.as_str())?;
+        if fs.exists() {
+            if let Some(f) = &existing {
+                let dirty = f.sync_state == "LOCAL_MODIFIED" || f.sync_state == "CONFLICT";
+                if dirty {
+                    let conflict_rel = rel.with_inserted_suffix(&format!(
+                        ".conflict-{}-{}",
+                        self.cfg.username,
+                        now()
+                    ));
+                    std::fs::rename(&fs, conflict_rel.to_fs_path(&self.cfg.vault_path))?;
+                    self.state.set_sync_state(
+                        rel.as_str(),
+                        "CONFLICT",
+                        Some("remote delete; local copy preserved"),
+                    )?;
+                    return Ok(());
+                }
+            }
+            let _ = std::fs::remove_file(&fs);
+        }
+        self.state.delete_file_row(rel.as_str())?;
+        Ok(())
+    }
+
+    /// Commit all dirty local files; returns summary.
+    pub async fn sync_now(&self, paths: Option<Vec<String>>) -> SyncSummaryDto {
+        let mut summary = SyncSummaryDto::default();
+        let targets: Vec<String> = match paths {
+            Some(ps) => ps,
+            None => self
+                .state
+                .list_files()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| f.sync_state == "LOCAL_MODIFIED" || f.sync_state == "ERROR")
+                .map(|f| f.rel_path)
+                .collect(),
+        };
+        for p in targets {
+            match RelPath::new(&p) {
+                Ok(rel) => match self.commit_file(&rel).await {
+                    Ok(()) => summary.committed += 1,
+                    Err(e) => summary.errors.push(format!("{p}: {e}")),
+                },
+                Err(e) => summary.errors.push(format!("{p}: {e}")),
+            }
+        }
+        // Retry queued offline actions, then pull remote changes — "Sync Now"
+        // must go both directions, not just push local commits.
+        if let Err(e) = self.process_pending().await {
+            summary.errors.push(format!("pending: {e}"));
+        }
+        match self.poll_changes().await {
+            Ok(n) => summary.downloaded = n,
+            Err(e) => summary.errors.push(format!("pull: {e}")),
+        }
+        summary
+    }
+
+    /// Poll server change log and apply events.
+    pub async fn poll_changes(&self) -> Result<usize> {
+        let since: i64 = self
+            .state
+            .meta_get("last_seq")?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let changes = self.client.changes(since).await?;
+        let mut max_seq = since;
+        for c in &changes {
+            max_seq = max_seq.max(c.seq);
+            if let Err(e) = self
+                .apply_change(&c.rel_path, &c.event_type, &c.payload)
+                .await
+            {
+                tracing::warn!(path = %c.rel_path, event = %c.event_type, "apply change failed: {e:#}");
+            }
+        }
+        if max_seq > since {
+            self.state.meta_set("last_seq", &max_seq.to_string())?;
+        }
+        Ok(changes.len())
+    }
+
+    /// Retry queued offline actions (COMMIT_FILE etc).
+    pub async fn process_pending(&self) -> Result<usize> {
+        let due = self.state.due_actions(now())?;
+        let mut done = 0;
+        for a in due {
+            let ok = match a.action_type.as_str() {
+                "COMMIT_FILE" => match RelPath::new(&a.rel_path) {
+                    Ok(rel) => self.commit_file(&rel).await.is_ok(),
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if ok {
+                self.state.remove_action(a.id)?;
+                done += 1;
+            } else {
+                let backoff = (a.retry_count + 1).min(6);
+                self.state
+                    .bump_action(a.id, a.retry_count + 1, now() + (1i64 << backoff) * 5)?;
+            }
+        }
+        Ok(done)
+    }
+}

@@ -49,7 +49,9 @@ impl IgnoreMatcher {
                 builder.add(Glob::new(&format!("**/{pat}"))?);
             }
         }
-        Ok(Self { set: builder.build()? })
+        Ok(Self {
+            set: builder.build()?,
+        })
     }
 
     pub fn with_defaults() -> Self {

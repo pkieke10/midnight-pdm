@@ -50,7 +50,10 @@ fn stream_cdc<R: Read>(reader: R, cfg: &ChunkerConfig) -> fastcdc::v2020::Stream
 
 /// Stream-chunk any `Read` source with FastCDC. Bounded memory: at most
 /// ~`max_bytes` resident per yielded chunk.
-pub fn chunk_reader<R: Read>(reader: R, cfg: &ChunkerConfig) -> impl Iterator<Item = io::Result<Chunk>> {
+pub fn chunk_reader<R: Read>(
+    reader: R,
+    cfg: &ChunkerConfig,
+) -> impl Iterator<Item = io::Result<Chunk>> {
     stream_cdc(reader, cfg).map(|res| {
         res.map(|c| Chunk {
             offset: c.offset,
@@ -72,7 +75,10 @@ pub fn chunk_slice(data: &[u8], cfg: &ChunkerConfig) -> io::Result<Vec<Chunk>> {
 }
 
 /// `(offset, len, blake3_hex)` for every chunk in a file.
-pub fn chunk_hashes_file(path: &Path, cfg: &ChunkerConfig) -> io::Result<Vec<(u64, usize, String)>> {
+pub fn chunk_hashes_file(
+    path: &Path,
+    cfg: &ChunkerConfig,
+) -> io::Result<Vec<(u64, usize, String)>> {
     let f = std::fs::File::open(path)?;
     let mut out = Vec::new();
     for c in chunk_reader(f, cfg) {
@@ -117,14 +123,23 @@ mod tests {
             max_bytes: 1024 * 1024,
         };
         let orig = chunk_slice(&base, &cfg).unwrap();
-        let orig_hashes: Vec<String> = orig.iter().map(|c| crate::hash::blake3_hex(&c.data)).collect();
+        let orig_hashes: Vec<String> = orig
+            .iter()
+            .map(|c| crate::hash::blake3_hex(&c.data))
+            .collect();
 
         let mut edited = base.clone();
         edited.splice(1000..1000, vec![0xCD; 1000]);
         let new = chunk_slice(&edited, &cfg).unwrap();
-        let new_hashes: Vec<String> = new.iter().map(|c| crate::hash::blake3_hex(&c.data)).collect();
+        let new_hashes: Vec<String> = new
+            .iter()
+            .map(|c| crate::hash::blake3_hex(&c.data))
+            .collect();
 
-        let reused = orig_hashes.iter().filter(|h| new_hashes.contains(h)).count();
+        let reused = orig_hashes
+            .iter()
+            .filter(|h| new_hashes.contains(h))
+            .count();
         assert!(
             reused * 10 >= orig_hashes.len() * 9,
             "only {reused}/{} chunks reused",

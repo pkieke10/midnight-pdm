@@ -56,3 +56,17 @@ pdm-cli setup --server http://127.0.0.1:8443 --token tok --username admin --vaul
 - Tag with `git tag -a vX.Y.Z && git push origin vX.Y.Z` — the release
   workflow builds Windows (NSIS installer + zip) and Linux artifacts and
   attaches them to a GitHub Release.
+
+## Web UI
+
+- `webui/` is a Vite + React + TS + Tailwind SPA (hand-rolled shadcn-style
+  components in `src/components/ui/`). Build: `cd webui && npm ci && npm run
+  build` → `webui/dist/`.
+- `pdm-server` embeds `webui/dist` via `rust-embed` (`api/web.rs`); `build.rs`
+  creates a stub `index.html` if dist is missing so cargo builds always work.
+  `dist/` is gitignored — CI and `install.sh` build it when npm is present.
+- SPA served at `/ui` (root `/` redirects); unknown extensionless paths fall
+  back to `index.html`. `/ui/logo.png` still served from `assets/`.
+- New API endpoints: `GET /api/v1/files/download` (streamed CAS assembly,
+  any version) and `GET /api/v1/files/preview` (text ≤1 MiB). SSE auth also
+  accepts `?token=` for EventSource.

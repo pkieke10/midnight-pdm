@@ -34,8 +34,8 @@ pub fn socket_path() -> PathBuf {
 /// Build the platform-appropriate local socket `Name`.
 #[cfg(unix)]
 pub fn socket_name() -> Name<'static> {
-    use interprocess::os::unix::local_socket::FilesystemUdSocket;
     use interprocess::local_socket::ToFsName;
+    use interprocess::os::unix::local_socket::FilesystemUdSocket;
     socket_path()
         .to_fs_name::<FilesystemUdSocket>()
         .expect("valid socket path")
@@ -119,7 +119,10 @@ pub fn request(req: &Request) -> Result<Response, IpcError> {
 /// Serve a listener, invoking `handler` for each request. Each connection is
 /// handled on its own thread; a connection may carry multiple sequential
 /// request/response pairs until the peer disconnects.
-pub fn serve_responder<F>(listener: interprocess::local_socket::Listener, handler: F) -> std::io::Result<()>
+pub fn serve_responder<F>(
+    listener: interprocess::local_socket::Listener,
+    handler: F,
+) -> std::io::Result<()>
 where
     F: Fn(&Request) -> Response + Send + Sync + 'static,
 {

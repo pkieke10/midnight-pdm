@@ -53,6 +53,7 @@ pub struct LocalFile {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // fields mirror pending_actions schema; some unused by retry loop
 pub struct PendingAction {
     pub id: i64,
     pub action_type: String,
@@ -132,7 +133,9 @@ impl StateDb {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     pub fn upsert_local_file(&self, f: &LocalFile) -> Result<()> {
@@ -154,9 +157,18 @@ impl StateDb {
                    last_error=excluded.last_error"
             ),
             params![
-                f.rel_path, f.synced_version, f.synced_manifest, f.local_hash, f.local_size,
-                f.local_mtime_ns, f.sync_state, f.locked_by_user, f.locked_by_device,
-                f.lock_expires_at, f.is_locked_by_me as i64, f.last_error
+                f.rel_path,
+                f.synced_version,
+                f.synced_manifest,
+                f.local_hash,
+                f.local_size,
+                f.local_mtime_ns,
+                f.sync_state,
+                f.locked_by_user,
+                f.locked_by_device,
+                f.lock_expires_at,
+                f.is_locked_by_me as i64,
+                f.last_error
             ],
         )?;
         Ok(())
@@ -164,7 +176,15 @@ impl StateDb {
 
     /// Partial update: only sync bookkeeping fields. Upserts so files first
     /// seen via a commit (no prior watcher row) are still recorded.
-    pub fn mark_synced(&self, rel_path: &str, version: i64, manifest: &str, local_hash: &str, size: i64, mtime_ns: i64) -> Result<()> {
+    pub fn mark_synced(
+        &self,
+        rel_path: &str,
+        version: i64,
+        manifest: &str,
+        local_hash: &str,
+        size: i64,
+        mtime_ns: i64,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO local_files (rel_path, synced_version, synced_manifest, local_hash, local_size, local_mtime_ns, sync_state, last_error)
@@ -192,7 +212,13 @@ impl StateDb {
         Ok(())
     }
 
-    pub fn set_local_modified(&self, rel_path: &str, hash: &str, size: i64, mtime_ns: i64) -> Result<()> {
+    pub fn set_local_modified(
+        &self,
+        rel_path: &str,
+        hash: &str,
+        size: i64,
+        mtime_ns: i64,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO local_files (rel_path, local_hash, local_size, local_mtime_ns, sync_state)
@@ -220,7 +246,8 @@ impl StateDb {
 
     pub fn list_files(&self) -> Result<Vec<LocalFile>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!("SELECT {COLS} FROM local_files ORDER BY rel_path"))?;
+        let mut stmt =
+            conn.prepare(&format!("SELECT {COLS} FROM local_files ORDER BY rel_path"))?;
         let rows = stmt
             .query_map([], map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -229,7 +256,10 @@ impl StateDb {
 
     pub fn delete_file_row(&self, rel_path: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM local_files WHERE rel_path=?1", params![rel_path])?;
+        conn.execute(
+            "DELETE FROM local_files WHERE rel_path=?1",
+            params![rel_path],
+        )?;
         Ok(())
     }
 
@@ -257,7 +287,14 @@ impl StateDb {
 
     // ---- pending actions ----
 
-    pub fn enqueue(&self, action_type: &str, rel_path: &str, payload: &str, next_retry_at: i64) -> Result<()> {
+    #[cfg(test)]
+    pub fn enqueue(
+        &self,
+        action_type: &str,
+        rel_path: &str,
+        payload: &str,
+        next_retry_at: i64,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO pending_actions (action_type, rel_path, payload_json, next_retry_at, created_at) VALUES (?1,?2,?3,?4,?5)",
@@ -310,9 +347,11 @@ impl StateDb {
 
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| r.get(0))
-            .optional()
-            .map_err(Into::into)
+        conn.query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
@@ -370,7 +409,8 @@ mod tests {
         assert_eq!(f.synced_manifest.as_deref(), Some("mhash"));
         assert_eq!(f.local_size, Some(42));
         db.set_local_modified("a.txt", "h2", 50, 100).unwrap();
-        db.set_sync_state("a.txt", "CONFLICT", Some("boom")).unwrap();
+        db.set_sync_state("a.txt", "CONFLICT", Some("boom"))
+            .unwrap();
         let f = db.get_file("a.txt").unwrap().unwrap();
         assert_eq!(f.sync_state, "CONFLICT");
         assert_eq!(f.last_error.as_deref(), Some("boom"));

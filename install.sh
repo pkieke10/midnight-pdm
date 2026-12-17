@@ -18,6 +18,15 @@ cd "$REPO_ROOT"
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
 # --- build -----------------------------------------------------------------
+# Build the web UI if Node is available and dist is missing — pdm-server
+# embeds webui/dist at compile time (build.rs falls back to a stub page).
+if [ ! -f webui/dist/index.html ] && command -v npm >/dev/null 2>&1; then
+    say "Building web UI (webui/dist missing)"
+    (cd webui && npm ci && npm run build)
+elif [ ! -f webui/dist/index.html ]; then
+    say "NOTE: webui/dist missing and npm not found — pdm-server will embed the stub UI page"
+fi
+
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     say "Building release binaries (pdm-daemon, pdm-cli, pdm-ui)"
     cargo build --release -p pdm-daemon -p pdm-cli -p pdm-ui

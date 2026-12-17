@@ -16,10 +16,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
+      - name: Build web UI
+        working-directory: webui
+        run: npm ci && npm run build
       - name: Verify version matches tag
         run: |
           $ver = "${{ github.ref_name }}" -replace '^v',''
@@ -62,8 +70,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Build web UI
+        working-directory: webui
+        run: npm ci && npm run build
       - name: Build release binaries
         run: cargo build --release -p pdm-server -p pdm-daemon -p pdm-cli -p pdm-ui
       - name: Package

@@ -93,7 +93,8 @@ pub fn spawn_backup_loop(
 ) {
     let dest_for_log = dest.clone();
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_minutes * 60));
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_secs(interval_minutes * 60));
         ticker.tick().await; // skip immediate
         loop {
             ticker.tick().await;

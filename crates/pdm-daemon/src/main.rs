@@ -66,14 +66,14 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| std::fs::File::create("NUL").expect("null file"));
         tracing_subscriber::fmt()
             .with_env_filter(filter())
-            .with_writer(FileMakeWriter(std::sync::Arc::new(std::sync::Mutex::new(file))))
+            .with_writer(FileMakeWriter(std::sync::Arc::new(std::sync::Mutex::new(
+                file,
+            ))))
             .init();
     }
     #[cfg(not(all(windows, not(debug_assertions))))]
     {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter())
-            .init();
+        tracing_subscriber::fmt().with_env_filter(filter()).init();
     }
 
     let cfg = ClientConfig::load(&config_path)?;
@@ -110,10 +110,13 @@ async fn main() -> Result<()> {
                 d.cfg.effective_ignore_patterns(),
             )?);
             let root = d.vault_path().to_path_buf();
+            let scan_sem = Arc::new(tokio::sync::Semaphore::new(32));
             tokio::spawn(async move {
                 let mut stack = vec![root.clone()];
                 while let Some(dir) = stack.pop() {
-                    let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
                     for e in entries.flatten() {
                         let p = e.path();
                         if p.is_dir() {
@@ -129,7 +132,11 @@ async fn main() -> Result<()> {
                             }
                             let d = d.clone();
                             let rel2 = rel.clone();
-                            tokio::spawn(async move { d.on_path_changed(&rel2, false).await });
+                            let sem = scan_sem.clone();
+                            tokio::spawn(async move {
+                                let _permit = sem.acquire().await;
+                                d.on_path_changed(&rel2, false).await
+                            });
                         }
                     }
                 }

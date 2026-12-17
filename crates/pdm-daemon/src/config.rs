@@ -86,7 +86,8 @@ pub fn config_dir() -> PathBuf {
     {
         std::env::var("APPDATA")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(".")).join("pdm")
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("pdm")
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -111,7 +112,8 @@ pub fn state_dir() -> PathBuf {
     {
         std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(".")).join("pdm")
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("pdm")
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -154,6 +156,7 @@ impl ClientConfig {
         Ok(cfg)
     }
 
+    #[allow(dead_code)] // API completeness; CLI writes config itself
     pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -164,7 +167,9 @@ impl ClientConfig {
     }
 
     pub fn is_configured(&self) -> bool {
-        !self.server_url.is_empty() && !self.token.is_empty() && !self.vault_path.as_os_str().is_empty()
+        !self.server_url.is_empty()
+            && !self.token.is_empty()
+            && !self.vault_path.as_os_str().is_empty()
     }
 }
 
@@ -186,5 +191,7 @@ pub fn default_device_id() -> String {
 }
 
 fn whoami_username() -> String {
-    std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "user".into())
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".into())
 }

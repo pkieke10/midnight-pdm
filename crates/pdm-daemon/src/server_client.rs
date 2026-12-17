@@ -1,17 +1,8 @@
 //! HTTP client for pdm-server REST API.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use pdm_core::manifest::Manifest;
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServerFile {
-    pub rel_path: String,
-    pub latest_version: i64,
-    pub latest_manifest: Option<String>,
-    pub is_deleted: bool,
-    pub updated_at: i64,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerVersion {
@@ -74,24 +65,27 @@ pub enum ApiError {
 }
 
 impl ServerClient {
-    pub fn new(base: &str, token: &str, vault: &str) -> Self {
-        Self {
-            http: reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(300))
-                .build()
-                .expect("reqwest client"),
+    pub fn new(base: &str, token: &str, vault: &str) -> Result<Self, ApiError> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(300))
+            .build()?;
+        Ok(Self {
+            http,
             base: base.trim_end_matches('/').to_string(),
             token: token.to_string(),
             vault: vault.to_string(),
-        }
+        })
     }
 
     fn auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         rb.bearer_auth(&self.token)
     }
 
-    async fn check<T: serde::de::DeserializeOwned>(&self, resp: reqwest::Response) -> Result<T, ApiError> {
+    async fn check<T: serde::de::DeserializeOwned>(
+        &self,
+        resp: reqwest::Response,
+    ) -> Result<T, ApiError> {
         let status = resp.status();
         let body = resp.bytes().await?;
         if !status.is_success() {
@@ -106,24 +100,6 @@ impl ServerClient {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    pub async fn ping(&self) -> Result<(), ApiError> {
-        self.http
-            .get(format!("{}/api/v1/ping", self.base))
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
-    }
-
-    pub async fn list_vaults(&self) -> Result<Vec<serde_json::Value>, ApiError> {
-        self.check(
-            self.auth(self.http.get(format!("{}/api/v1/vaults", self.base)))
-                .send()
-                .await?,
-        )
-        .await
-    }
-
     pub async fn missing_chunks(&self, hashes: &[String]) -> Result<Vec<String>, ApiError> {
         #[derive(Deserialize)]
         struct R {
@@ -131,10 +107,13 @@ impl ServerClient {
         }
         let r: R = self
             .check(
-                self.auth(self.http.post(format!("{}/api/v1/chunks/missing", self.base)))
-                    .json(&serde_json::json!({ "hashes": hashes }))
-                    .send()
-                    .await?,
+                self.auth(
+                    self.http
+                        .post(format!("{}/api/v1/chunks/missing", self.base)),
+                )
+                .json(&serde_json::json!({ "hashes": hashes }))
+                .send()
+                .await?,
             )
             .await?;
         Ok(r.missing)
@@ -154,7 +133,10 @@ impl ServerClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Http { status: status.as_u16(), body });
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                body,
+            });
         }
         Ok(())
     }
@@ -167,11 +149,17 @@ impl ServerClient {
             .await?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(ApiError::Http { status: 404, body: "not found".into() });
+            return Err(ApiError::Http {
+                status: 404,
+                body: "not found".into(),
+            });
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Http { status: status.as_u16(), body });
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                body,
+            });
         }
         Ok(resp.bytes().await?.to_vec())
     }
@@ -185,10 +173,13 @@ impl ServerClient {
         }
         let r: R = self
             .check(
-                self.auth(self.http.post(format!("{}/api/v1/manifests/commit", self.base)))
-                    .json(&serde_json::json!({ "manifest": value }))
-                    .send()
-                    .await?,
+                self.auth(
+                    self.http
+                        .post(format!("{}/api/v1/manifests/commit", self.base)),
+                )
+                .json(&serde_json::json!({ "manifest": value }))
+                .send()
+                .await?,
             )
             .await?;
         Ok((r.version, r.manifest_hash))
@@ -206,29 +197,12 @@ impl ServerClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::Http { status: status.as_u16(), body });
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                body,
+            });
         }
         Ok(())
-    }
-
-    pub async fn list_files(&self) -> Result<Vec<ServerFile>, ApiError> {
-        #[derive(Deserialize)]
-        struct Wrapper(Vec<ServerFile>);
-        // endpoint returns a bare JSON array
-        let resp = self
-            .auth(
-                self.http
-                    .get(format!("{}/api/v1/files", self.base))
-                    .query(&[("vault_id", self.vault.as_str())]),
-            )
-            .send()
-            .await?;
-        let status = resp.status();
-        let body = resp.bytes().await?;
-        if !status.is_success() {
-            return Err(ApiError::Http { status: status.as_u16(), body: String::from_utf8_lossy(&body).into_owned() });
-        }
-        Ok(serde_json::from_slice::<Vec<ServerFile>>(&body)?)
     }
 
     pub async fn versions(&self, path: &str) -> Result<Vec<ServerVersion>, ApiError> {
@@ -243,7 +217,10 @@ impl ServerClient {
         let status = resp.status();
         let body = resp.bytes().await?;
         if !status.is_success() {
-            return Err(ApiError::Http { status: status.as_u16(), body: String::from_utf8_lossy(&body).into_owned() });
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
         }
         Ok(serde_json::from_slice::<Vec<ServerVersion>>(&body)?)
     }
@@ -264,7 +241,10 @@ impl ServerClient {
         let status = resp.status();
         let body = resp.bytes().await?;
         if !status.is_success() {
-            return Err(ApiError::Http { status: status.as_u16(), body: String::from_utf8_lossy(&body).into_owned() });
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
         }
         Ok(serde_json::from_slice::<Manifest>(&body)?)
     }
@@ -274,62 +254,88 @@ impl ServerClient {
             .auth(
                 self.http
                     .get(format!("{}/api/v1/changes", self.base))
-                    .query(&[("vault_id", self.vault.as_str()), ("since_seq", &since_seq.to_string())]),
+                    .query(&[
+                        ("vault_id", self.vault.as_str()),
+                        ("since_seq", &since_seq.to_string()),
+                        ("limit", "500"),
+                    ]),
             )
             .send()
             .await?;
         let status = resp.status();
         let body = resp.bytes().await?;
         if !status.is_success() {
-            return Err(ApiError::Http { status: status.as_u16(), body: String::from_utf8_lossy(&body).into_owned() });
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
         }
         Ok(serde_json::from_slice::<Vec<ServerChange>>(&body)?)
     }
 
-    pub async fn locks_acquire(&self, paths: &[String], device_id: &str, ttl: u64) -> Result<LockBatchResp, ApiError> {
+    pub async fn locks_acquire(
+        &self,
+        paths: &[String],
+        device_id: &str,
+        ttl: u64,
+    ) -> Result<LockBatchResp, ApiError> {
         self.check(
-            self.auth(self.http.post(format!("{}/api/v1/locks/acquire", self.base)))
-                .json(&serde_json::json!({
-                    "vault_id": self.vault,
-                    "paths": paths,
-                    "ttl_secs": ttl,
-                    "device_id": device_id,
-                }))
-                .send()
-                .await?,
+            self.auth(
+                self.http
+                    .post(format!("{}/api/v1/locks/acquire", self.base)),
+            )
+            .json(&serde_json::json!({
+                "vault_id": self.vault,
+                "paths": paths,
+                "ttl_secs": ttl,
+                "device_id": device_id,
+            }))
+            .send()
+            .await?,
         )
         .await
     }
 
     pub async fn locks_release(&self, paths: &[String]) -> Result<LockBatchResp, ApiError> {
         self.check(
-            self.auth(self.http.post(format!("{}/api/v1/locks/release", self.base)))
-                .json(&serde_json::json!({
-                    "vault_id": self.vault,
-                    "paths": paths,
-                }))
-                .send()
-                .await?,
+            self.auth(
+                self.http
+                    .post(format!("{}/api/v1/locks/release", self.base)),
+            )
+            .json(&serde_json::json!({
+                "vault_id": self.vault,
+                "paths": paths,
+            }))
+            .send()
+            .await?,
         )
         .await
     }
 
-    pub async fn locks_heartbeat(&self, paths: &[String], device_id: &str, ttl: u64) -> Result<usize, ApiError> {
+    pub async fn locks_heartbeat(
+        &self,
+        paths: &[String],
+        device_id: &str,
+        ttl: u64,
+    ) -> Result<usize, ApiError> {
         #[derive(Deserialize)]
         struct R {
             refreshed: usize,
         }
         let r: R = self
             .check(
-                self.auth(self.http.post(format!("{}/api/v1/locks/heartbeat", self.base)))
-                    .json(&serde_json::json!({
-                        "vault_id": self.vault,
-                        "paths": paths,
-                        "device_id": device_id,
-                        "ttl_secs": ttl,
-                    }))
-                    .send()
-                    .await?,
+                self.auth(
+                    self.http
+                        .post(format!("{}/api/v1/locks/heartbeat", self.base)),
+                )
+                .json(&serde_json::json!({
+                    "vault_id": self.vault,
+                    "paths": paths,
+                    "device_id": device_id,
+                    "ttl_secs": ttl,
+                }))
+                .send()
+                .await?,
             )
             .await?;
         Ok(r.refreshed)
@@ -348,7 +354,10 @@ impl ServerClient {
         let status = resp.status();
         let body = resp.bytes().await?;
         if !status.is_success() {
-            return Err(ApiError::Http { status: status.as_u16(), body: String::from_utf8_lossy(&body).into_owned() });
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
         }
         Ok(serde_json::from_slice::<Vec<ServerLock>>(&body)?)
     }
@@ -372,9 +381,4 @@ impl ServerClient {
             .await?;
         Ok(r.released)
     }
-}
-
-/// Convenience: anyhow error with context.
-pub fn ctx<T>(r: Result<T, ApiError>, what: &str) -> Result<T> {
-    r.map_err(|e| anyhow::anyhow!("{what}: {e}"))
 }

@@ -1,6 +1,7 @@
 use pdm_server::{api, backup, blobs, config, db};
 
 use anyhow::Result;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[tokio::main]
@@ -18,14 +19,21 @@ async fn main() -> Result<()> {
         .position(|a| a == "--config" || a == "-c")
         .and_then(|i| args.get(i + 1))
         .map(String::as_str)
-        .or_else(|| std::env::var("PDM_CONFIG").ok().map(|s| Box::leak(s.into_boxed_str()) as &str));
+        .or_else(|| {
+            std::env::var("PDM_CONFIG")
+                .ok()
+                .map(|s| Box::leak(s.into_boxed_str()) as &str)
+        });
 
     let cfg = config::load(config_path)?;
     std::fs::create_dir_all(&cfg.data_dir)?;
 
     // SQLite (postgres driver is a documented future extension)
     if cfg.db_driver != "sqlite" {
-        anyhow::bail!("only sqlite driver is implemented in this build (got {})", cfg.db_driver);
+        anyhow::bail!(
+            "only sqlite driver is implemented in this build (got {})",
+            cfg.db_driver
+        );
     }
     let db_path = cfg.resolved_sqlite_path();
     let db = Arc::new(db::Db::open(&db_path)?);
@@ -78,6 +86,7 @@ async fn main() -> Result<()> {
         config: Arc::new(cfg.clone()),
         events,
         update_cache: Arc::new(std::sync::Mutex::new(None)),
+        login_guard: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
 
     // Lock lease sweeper.
@@ -87,7 +96,7 @@ async fn main() -> Result<()> {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
             loop {
                 ticker.tick().await;
-                match db.sweep_expired_locks() {
+                match db.sweep_expired() {
                     Ok(0) => {}
                     Ok(n) => tracing::info!("swept {n} expired lock(s)"),
                     Err(e) => tracing::warn!("lock sweep failed: {e}"),
@@ -117,12 +126,17 @@ async fn main() -> Result<()> {
     if cfg.tls_cert_path.is_some() && cfg.tls_key_path.is_some() {
         // TLS termination is expected via reverse proxy in this build;
         // warn if cert paths were provided without an impl.
-        tracing::warn!("tls_cert_path set but in-process TLS is not yet implemented; use a reverse proxy");
+        tracing::warn!(
+            "tls_cert_path set but in-process TLS is not yet implemented; use a reverse proxy"
+        );
     }
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 

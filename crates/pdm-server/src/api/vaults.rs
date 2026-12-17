@@ -1,0 +1,40 @@
+//! Vault listing/creation.
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+
+use super::dto::{CreateVaultReq, VaultDto};
+use super::{err, is_admin, AppState, AuthUser};
+
+pub async fn list_vaults(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+) -> Result<Json<Vec<VaultDto>>, (StatusCode, String)> {
+    let vaults = state.db.list_vaults().map_err(err)?;
+    Ok(Json(
+        vaults
+            .into_iter()
+            .map(|v| VaultDto {
+                id: v.id,
+                name: v.name,
+            })
+            .collect(),
+    ))
+}
+
+pub async fn create_vault(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(req): Json<CreateVaultReq>,
+) -> Result<Json<VaultDto>, (StatusCode, String)> {
+    if !is_admin(&auth.0) {
+        return Err((StatusCode::FORBIDDEN, "admin only".into()));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    state
+        .db
+        .create_vault(&id, &req.name)
+        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+    Ok(Json(VaultDto { id, name: req.name }))
+}

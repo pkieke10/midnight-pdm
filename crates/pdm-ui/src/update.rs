@@ -12,6 +12,7 @@ pub struct Asset {
     #[serde(rename = "browser_download_url")]
     pub url: String,
     #[serde(default)]
+    #[allow(dead_code)] // informational; UI shows tag/url not sizes yet
     pub size: u64,
 }
 

@@ -7,7 +7,11 @@ use pdm_ipc::proto::*;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "pdm", version, about = "Midnight PDM — file locking & sync client")]
+#[command(
+    name = "pdm",
+    version,
+    about = "Midnight PDM — file locking & sync client"
+)]
 struct Cli {
     /// Path to client.toml (default: platform config dir)
     #[arg(long, global = true)]
@@ -61,9 +65,7 @@ enum Cmd {
         reason: String,
     },
     /// Trigger sync now for paths (or all dirty files)
-    Sync {
-        paths: Vec<String>,
-    },
+    Sync { paths: Vec<String> },
     /// Show version history for a file
     History { path: String },
     /// Restore a specific version into the vault
@@ -99,12 +101,28 @@ async fn main() -> Result<()> {
 
     if let Cmd::Reload = cli.cmd {
         if let Response::OperationResult(r) = req(Request::ReloadConfig)? {
-            println!("{}", if r.ok { r.message } else { format!("failed: {}", r.message) });
+            println!(
+                "{}",
+                if r.ok {
+                    r.message
+                } else {
+                    format!("failed: {}", r.message)
+                }
+            );
         }
         return Ok(());
     }
 
-    if let Cmd::Setup { server, token, username, vault, vault_id, auto_lock_exts, ignore } = cli.cmd {
+    if let Cmd::Setup {
+        server,
+        token,
+        username,
+        vault,
+        vault_id,
+        auto_lock_exts,
+        ignore,
+    } = cli.cmd
+    {
         let mut cfg = pdm_daemon_config_empty()?;
         cfg.server_url = server;
         cfg.token = token;
@@ -131,14 +149,18 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Lock { paths, ttl } => {
-            if let Response::LockBatch(b) = req(Request::LockFiles { paths, ttl_secs: ttl })? {
+            if let Response::LockBatch(b) = req(Request::LockFiles {
+                paths,
+                ttl_secs: ttl,
+            })? {
                 print_json(&b)?;
             }
         }
         Cmd::Unlock { paths, no_commit } => {
-            if let Response::UnlockBatch(b) =
-                req(Request::UnlockFiles { paths, commit_if_dirty: !no_commit })?
-            {
+            if let Response::UnlockBatch(b) = req(Request::UnlockFiles {
+                paths,
+                commit_if_dirty: !no_commit,
+            })? {
                 print_json(&b)?;
             }
         }
@@ -173,13 +195,20 @@ fn pdm_cli_config_path() -> PathBuf {
     // mirror daemon's config dir
     #[cfg(target_os = "windows")]
     {
-        std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(".")).join("pdm/client.toml")
+        std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("pdm/client.toml")
     }
     #[cfg(not(target_os = "windows"))]
     {
         std::env::var("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")).unwrap_or_else(|_| PathBuf::from(".")))
+            .unwrap_or_else(|_| {
+                std::env::var("HOME")
+                    .map(|h| PathBuf::from(h).join(".config"))
+                    .unwrap_or_else(|_| PathBuf::from("."))
+            })
             .join("pdm/client.toml")
     }
 }

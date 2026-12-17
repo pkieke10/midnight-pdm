@@ -9,9 +9,9 @@ pub mod ignore;
 pub mod manifest;
 pub mod path;
 
-pub use chunker::{ChunkerConfig, chunk_reader, chunk_slice};
+pub use chunker::{chunk_reader, chunk_slice, ChunkerConfig};
 pub use compress::{compress, decompress};
 pub use hash::{blake3_hex, file_hash};
-pub use ignore::{IgnoreMatcher, default_ignore_patterns};
+pub use ignore::{default_ignore_patterns, IgnoreMatcher};
 pub use manifest::{ChunkEntry, ChunkerInfo, Manifest};
 pub use path::RelPath;

@@ -173,10 +173,7 @@ pub fn load(path: Option<&str>) -> anyhow::Result<ServerConfig> {
             .as_ref()
             .and_then(|b| b.interval_minutes)
             .unwrap_or_else(default_backup_interval),
-        backup_destination_dir: cfg
-            .backup
-            .as_ref()
-            .and_then(|b| b.destination_dir.clone()),
+        backup_destination_dir: cfg.backup.as_ref().and_then(|b| b.destination_dir.clone()),
         retain_snapshots: cfg
             .backup
             .as_ref()
