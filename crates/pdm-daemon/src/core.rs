@@ -563,22 +563,32 @@ impl Daemon {
             }
         }
         match self.client.locks_release(paths).await {
-            Ok(resp) => UnlockBatchResult {
-                results: resp
-                    .results
-                    .into_iter()
-                    .map(|r| LockResultDto {
+            Ok(resp) => {
+                let mut out = Vec::new();
+                for r in resp.results {
+                    let released = r.status == "released";
+                    if released {
+                        // clear local lock bookkeeping so status/UI updates
+                        let _ = self.state.set_lock_state(
+                            &r.path, None, None, None, false,
+                        );
+                        // restore write access — we owned the lock
+                        let fs = self
+                            .cfg
+                            .vault_path
+                            .join(r.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        let _ = set_writable(&fs, true);
+                    }
+                    out.push(LockResultDto {
                         path: r.path,
-                        status: match r.status.as_str() {
-                            "released" => LockStatus::Released,
-                            _ => LockStatus::Error,
-                        },
+                        status: if released { LockStatus::Released } else { LockStatus::Error },
                         locked_by: None,
                         expires_at: None,
                         message: r.message,
-                    })
-                    .collect(),
-            },
+                    });
+                }
+                UnlockBatchResult { results: out }
+            }
             Err(e) => UnlockBatchResult {
                 results: paths
                     .iter()
@@ -793,6 +803,15 @@ impl Daemon {
                 },
                 Err(e) => summary.errors.push(format!("{p}: {e}")),
             }
+        }
+        // Retry queued offline actions, then pull remote changes — "Sync Now"
+        // must go both directions, not just push local commits.
+        if let Err(e) = self.process_pending().await {
+            summary.errors.push(format!("pending: {e}"));
+        }
+        match self.poll_changes().await {
+            Ok(n) => summary.downloaded = n,
+            Err(e) => summary.errors.push(format!("pull: {e}")),
         }
         summary
     }
