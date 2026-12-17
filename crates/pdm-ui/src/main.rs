@@ -207,8 +207,9 @@ struct PdmApp {
     daemon_seen: bool,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
+    /// Main window HWND, captured each frame for the tray thread.
     #[cfg(windows)]
-    force_quit: bool,
+    hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     // auto-updater
     update_info: Option<update::UpdateInfo>,
     update_dl: Option<(String, String)>, // (asset url, tag)
@@ -232,6 +233,10 @@ impl PdmApp {
         } else {
             (String::new(), String::new(), String::new(), ".sldprt,.sldasm,.slddrw".into(), String::new())
         };
+        #[cfg(windows)]
+        let hwnd = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        #[cfg(windows)]
+        let tray = tray::Tray::new(hwnd.clone());
         let mut app = Self {
             ipc,
             inbox,
@@ -260,9 +265,9 @@ impl PdmApp {
             last_daemon_spawn: std::time::Instant::now() - std::time::Duration::from_secs(60),
             daemon_seen: false,
             #[cfg(windows)]
-            tray: tray::Tray::new(),
+            hwnd,
             #[cfg(windows)]
-            force_quit: false,
+            tray,
             update_info: None,
             update_dl: None,
             update_msg: String::new(),
@@ -485,32 +490,6 @@ impl PdmApp {
         self.wiz_vaults.get(self.wiz_vault_sel).map(|(id, _)| id.clone())
     }
 
-    /// Windows: drain tray menu/click events.
-    #[cfg(windows)]
-    fn poll_tray(&mut self, ctx: &egui::Context) {
-        use tray_icon::menu::MenuEvent;
-        use tray_icon::TrayIconEvent;
-
-        let show = |ctx: &egui::Context| {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        };
-        for ev in MenuEvent::receiver().try_iter() {
-            if ev.id == "open" {
-                show(ctx);
-            } else if ev.id == "quit" {
-                self.force_quit = true;
-                std::process::exit(0);
-            }
-        }
-        for ev in TrayIconEvent::receiver().try_iter() {
-            if matches!(ev, TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }) {
-                show(ctx);
-            }
-        }
-    }
-
     // ---------- auto-updater ----------
 
     fn check_updates(&mut self) {
@@ -626,13 +605,22 @@ impl PdmApp {
 }
 
 impl eframe::App for PdmApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain();
+        // Capture the native window handle for the tray thread.
         #[cfg(windows)]
-        self.poll_tray(ctx);
+        {
+            use raw_window_handle::HasWindowHandle as _;
+            if let Ok(h) = frame.window_handle() {
+                if let raw_window_handle::RawWindowHandle::Win32(w) = h.as_raw() {
+                    use std::sync::atomic::Ordering;
+                    self.hwnd.store(w.hwnd.get() as isize, Ordering::Relaxed);
+                }
+            }
+        }
         // Close button hides to tray instead of quitting (Windows).
         #[cfg(windows)]
-        if !self.force_quit && ctx.input(|i| i.viewport().close_requested()) {
+        if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -1018,16 +1006,24 @@ impl eframe::App for PdmApp {
 
 #[cfg(windows)]
 mod tray {
-    use tray_icon::menu::{Menu, MenuItem};
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::Arc;
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
 
-    /// Keeps the tray icon alive for the app's lifetime.
+    /// Keeps the tray icon alive and services its events on a dedicated
+    /// thread — egui's update loop stops repainting while the window is
+    /// hidden, so tray clicks must not depend on it.
     pub struct Tray {
         _icon: TrayIcon,
     }
 
     impl Tray {
-        pub fn new() -> Option<Self> {
+        pub fn new(hwnd: Arc<AtomicIsize>) -> Option<Self> {
             let png = include_bytes!("../../../assets/midnight-pdm-64.png");
             let img = image::load_from_memory(png).ok()?.to_rgba8();
             let (w, h) = img.dimensions();
@@ -1045,7 +1041,48 @@ mod tray {
                 .with_icon(icon)
                 .build()
                 .ok()?;
+
+            // Event loop on its own thread (egui stops repainting while the
+            // window is hidden, so tray events can't wait for update()).
+            let hwnd2 = hwnd.clone();
+            std::thread::spawn(move || loop {
+                while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                    if ev.id == "open" {
+                        show_window(&hwnd2);
+                    } else if ev.id == "quit" {
+                        std::process::exit(0);
+                    }
+                }
+                while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                    if matches!(
+                        ev,
+                        TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }
+                    ) {
+                        show_window(&hwnd2);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            });
+
             Some(Self { _icon: icon })
+        }
+    }
+
+    /// Restore + focus the main window from its HWND (works while hidden,
+    /// which is when the tray is the only way back in).
+    fn show_window(hwnd: &AtomicIsize) {
+        let h = hwnd.load(Ordering::Relaxed);
+        if h == 0 {
+            return;
+        }
+        unsafe {
+            let w: HWND = h as *mut core::ffi::c_void;
+            if IsIconic(w).0 != 0 {
+                ShowWindow(w, SW_RESTORE);
+            } else {
+                ShowWindow(w, SW_SHOW);
+            }
+            SetForegroundWindow(w);
         }
     }
 }

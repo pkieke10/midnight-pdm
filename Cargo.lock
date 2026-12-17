@@ -3312,6 +3312,7 @@ dependencies = [
  "egui",
  "image",
  "pdm-ipc",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",
@@ -3319,6 +3320,7 @@ dependencies = [
  "toml",
  "tracing-subscriber",
  "tray-icon",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
