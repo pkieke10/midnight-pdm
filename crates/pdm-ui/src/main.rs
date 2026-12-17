@@ -234,7 +234,8 @@ impl PdmApp {
 }
 
 impl eframe::App for PdmApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain();
         // Capture the native window handle for the tray thread.
         #[cfg(windows)]
