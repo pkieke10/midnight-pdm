@@ -1077,7 +1077,7 @@ mod tray {
         }
         unsafe {
             let w: HWND = h as *mut core::ffi::c_void;
-            if IsIconic(w).0 != 0 {
+            if IsIconic(w) != 0 {
                 ShowWindow(w, SW_RESTORE);
             } else {
                 ShowWindow(w, SW_SHOW);
