@@ -96,8 +96,8 @@ pub fn write_apply_script(
     let body = if cfg!(windows) {
         format!(
             r#"$ErrorActionPreference = 'SilentlyContinue'
-$pid = {ui_pid}
-while (Get-Process -Id $pid) {{ Start-Sleep -Milliseconds 300 }}
+$targetPid = {ui_pid}
+while (Get-Process -Id $targetPid) {{ Start-Sleep -Milliseconds 300 }}
 Expand-Archive -LiteralPath '{pkg_s}' -DestinationPath '{work_s}\extracted' -Force
 Get-ChildItem '{work_s}\extracted' -Filter *.exe | Copy-Item -Destination '{dir_s}' -Force
 Start-Process -FilePath '{dir_s}\pdm-daemon.exe' -WindowStyle Hidden

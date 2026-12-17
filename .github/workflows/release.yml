@@ -20,6 +20,13 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
+      - name: Verify version matches tag
+        run: |
+          $ver = "${{ github.ref_name }}" -replace '^v',''
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -notmatch "(?m)^version = `"$([regex]::Escape($ver))`"") {
+            throw "workspace version does not match tag v$ver — bump Cargo.toml before tagging"
+          }
       - name: Build release binaries
         run: cargo build --release -p pdm-server -p pdm-daemon -p pdm-cli -p pdm-ui
       - name: Stage binaries

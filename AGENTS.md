@@ -47,3 +47,12 @@ pdm-cli setup --server http://127.0.0.1:8443 --token tok --username admin --vaul
   `K_PLUGIN_CLASS_WITH_JSON(Cls, "file.json")`.
 - pkill pattern `target/debug/pdm-daemon` matches the wrapping bash -c too —
   use `pkill -x pdm-daemon`.
+
+## Releases
+
+- Bump `version` in the root `Cargo.toml` (`[workspace.package]`) to match
+  the tag BEFORE tagging — the release workflow now fails if they differ,
+  and `pdm-ui` reports `CARGO_PKG_VERSION` for update checks.
+- Tag with `git tag -a vX.Y.Z && git push origin vX.Y.Z` — the release
+  workflow builds Windows (NSIS installer + zip) and Linux artifacts and
+  attaches them to a GitHub Release.
