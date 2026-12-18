@@ -103,15 +103,18 @@ export component MainWindow inherits Window {
             Text { text: "pending: \{root.pending-count}"; color: #64748b; vertical-alignment: center; }
             Rectangle { horizontal-stretch: 1; }
             Button {
+                vertical-stretch: 0;
                 text: "Sync Now";
                 primary: true;
                 clicked => { root.do-sync(); }
             }
             Button {
+                vertical-stretch: 0;
                 text: "Check for Updates";
                 clicked => { root.do-check-updates(); }
             }
             Button {
+                vertical-stretch: 0;
                 text: "Setup";
                 clicked => { root.do-setup(); }
             }
@@ -374,6 +377,10 @@ export component MainWindow inherits Window {
                         text: "Later";
                         clicked => { root.upd-later(); }
                     }
+                    Button {
+                        text: "Close";
+                        clicked => { root.upd-later(); }
+                    }
                 }
             }
             Text {
@@ -422,18 +429,32 @@ export component MainWindow inherits Window {
                 }
 
                 // server & account
-                GridLayout {
-                    Text { text: "Server URL"; color: #8b96ad; vertical-alignment: center; }
-                    LineEdit {
-                        text <=> root.wiz-server;
-                        placeholder-text: "https://pdm.example.com:8443";
+                VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text { text: "Server URL"; color: #8b96ad; width: 110px; vertical-alignment: center; }
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.wiz-server;
+                            placeholder-text: "https://pdm.example.com:8443";
+                        }
                     }
-                    Text { text: "Username"; color: #8b96ad; vertical-alignment: center; }
-                    LineEdit { text <=> root.wiz-user; }
-                    Text { text: "Password"; color: #8b96ad; vertical-alignment: center; }
-                    LineEdit { text <=> root.wiz-pass; input-type: password; placeholder-text: "for web login"; }
-                    Text { text: "API token"; color: #8b96ad; vertical-alignment: center; }
-                    LineEdit { text <=> root.wiz-token; input-type: password; placeholder-text: "daemon/CLI token"; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text { text: "Username"; color: #8b96ad; width: 110px; vertical-alignment: center; }
+                        LineEdit { horizontal-stretch: 1; text <=> root.wiz-user; }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text { text: "Password"; color: #8b96ad; width: 110px; vertical-alignment: center; }
+                        LineEdit { horizontal-stretch: 1; text <=> root.wiz-pass; input-type: password; placeholder-text: "for web login"; }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text { text: "API token"; color: #8b96ad; width: 110px; vertical-alignment: center; }
+                        LineEdit { horizontal-stretch: 1; text <=> root.wiz-token; input-type: password; placeholder-text: "daemon/CLI token"; }
+                    }
                 }
                 HorizontalLayout {
                     spacing: 8px;
@@ -505,23 +526,32 @@ export component MainWindow inherits Window {
                 }
 
                 // local folder & options
-                GridLayout {
-                    Text { text: "Local vault folder"; color: #8b96ad; vertical-alignment: center; }
+                VerticalLayout {
+                    spacing: 8px;
                     HorizontalLayout {
-                        spacing: 6px;
-                        LineEdit {
+                        spacing: 12px;
+                        Text { text: "Local folder"; color: #8b96ad; width: 110px; vertical-alignment: center; }
+                        HorizontalLayout {
                             horizontal-stretch: 1;
-                            text <=> root.wiz-vault-path;
-                            placeholder-text: "/path/to/local/folder";
-                        }
-                        Button {
-                            text: "…";
-                            width: 36px;
-                            clicked => { root.wiz-browse(); }
+                            spacing: 6px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.wiz-vault-path;
+                                placeholder-text: "/path/to/local/folder";
+                            }
+                            Button {
+                                vertical-stretch: 0;
+                                text: "…";
+                                width: 36px;
+                                clicked => { root.wiz-browse(); }
+                            }
                         }
                     }
-                    Text { text: "Auto-lock extensions"; color: #8b96ad; vertical-alignment: center; }
-                    LineEdit { text <=> root.wiz-exts; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text { text: "Auto-lock exts"; color: #8b96ad; width: 110px; vertical-alignment: center; }
+                        LineEdit { horizontal-stretch: 1; text <=> root.wiz-exts; }
+                    }
                 }
 
                 Rectangle { vertical-stretch: 1; }

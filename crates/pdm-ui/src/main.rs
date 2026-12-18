@@ -177,7 +177,10 @@ impl PdmApp {
                 }
                 UiMsg::Versions(v) => self.versions = v,
                 UiMsg::Authed { token } => {
-                    self.wiz_token = token;
+                    self.wiz_token = token.clone();
+                    // keep the UI field in sync so pull_inputs() doesn't
+                    // clobber the session token with the empty password field
+                    self.ui.set_wiz_token(token.into());
                     self.wiz_authed = true;
                     self.wiz_busy = false;
                     self.status_msg = "authenticated — select a vault".into();
@@ -270,8 +273,18 @@ impl PdmApp {
         self.ui.set_vault_text(vtext.into());
         self.ui.set_pending_count(pending as i32);
         self.ui.set_status_msg(self.status_msg.clone().into());
+        self.ui.set_filter_text(self.filter.clone().into());
         self.ui
             .set_selected_path(self.selected.clone().unwrap_or_default().into());
+        // two-way wizard fields: pull_inputs() ran first this poll, so
+        // pushing back is a no-op unless state changed (e.g. authed token)
+        self.ui.set_wiz_server(self.wiz_server.clone().into());
+        self.ui.set_wiz_user(self.wiz_user.clone().into());
+        self.ui.set_wiz_pass(self.wiz_pass.clone().into());
+        self.ui.set_wiz_token(self.wiz_token.clone().into());
+        self.ui.set_wiz_vault_path(self.wiz_vault.clone().into());
+        self.ui.set_wiz_exts(self.wiz_exts.clone().into());
+        self.ui.set_wiz_new_vault(self.wiz_new_vault.clone().into());
 
         // file rows (filter applied)
         let filter = self.filter.to_lowercase();
