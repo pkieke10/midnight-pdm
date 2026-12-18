@@ -14,8 +14,13 @@ export struct VersionRow {
 }
 
 export component MainWindow inherits Window {
-    width: 1180px;
-    height: 760px;
+    // `width`/`height` on Window constrain its layout size and prevent the
+    // native window manager from resizing it. Use preferred dimensions for
+    // the initial size, with minimums to keep the toolbar and dialogs usable.
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 960px;
+    min-height: 560px;
     background: #0e1118;
     default-font-family: "Sans";
     default-font-size: 14px;
@@ -100,7 +105,13 @@ export component MainWindow inherits Window {
                 background: root.daemon-ok ? #34d399 : #64748b;
                 vertical-stretch: 0; horizontal-stretch: 0;
             }
-            Text { text: root.daemon-text; color: #9aa7bd; vertical-alignment: center; }
+            Text {
+                text: root.daemon-text;
+                color: #9aa7bd;
+                vertical-alignment: center;
+                width: 240px;
+                overflow: elide;
+            }
             if root.vault-text != "" : Text { text: root.vault-text; color: #64748b; vertical-alignment: center; }
             Text { text: "pending: \{root.pending-count}"; color: #64748b; vertical-alignment: center; }
             Rectangle { horizontal-stretch: 1; }
@@ -284,6 +295,7 @@ export component MainWindow inherits Window {
                         color: #64748b;
                         font-size: 12px;
                         vertical-alignment: center;
+                        width: 280px;
                         overflow: elide;
                     }
                 }
