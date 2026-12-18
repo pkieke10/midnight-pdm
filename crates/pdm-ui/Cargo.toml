@@ -7,7 +7,7 @@ description = "Midnight PDM desktop UI (Slint)"
 
 [dependencies]
 pdm-ipc.workspace = true
-slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-winit-femtovg", "compat-1-18"] }
+slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-winit-femtovg", "compat-1-18", "raw-window-handle-06"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

@@ -508,10 +508,13 @@ impl PdmApp {
     #[cfg(windows)]
     fn capture_hwnd(&mut self) {
         use raw_window_handle::HasWindowHandle as _;
+        use slint::private_unstable_api::re_exports::WindowInner;
         if self.hwnd.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             return;
         }
-        if let Ok(h) = self.ui.window().window_handle() {
+        let inner = WindowInner::from_pub(&self.ui.window());
+        let adapter = inner.window_adapter();
+        if let Ok(h) = adapter.window_handle_06() {
             if let raw_window_handle::RawWindowHandle::Win32(w) = h.as_raw() {
                 self.hwnd
                     .store(w.hwnd.get() as isize, std::sync::atomic::Ordering::Relaxed);
