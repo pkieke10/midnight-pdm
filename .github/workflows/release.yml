@@ -80,6 +80,13 @@ jobs:
       - name: Build web UI
         working-directory: webui
         run: npm ci && npm run build
+      - name: Install system deps for Slint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libwayland-dev libgl1 libegl1 pkg-config
       - name: Build release binaries
         run: cargo build --release -p pdm-server -p pdm-daemon -p pdm-cli -p pdm-ui
       - name: Package
