@@ -16,3 +16,8 @@ Thumbs.db
 # Runtime data (never commit vaults/state)
 pdm-data/
 *.pdm-tmp*
+
+# Docusaurus site
+website/node_modules/
+website/build/
+website/.docusaurus/

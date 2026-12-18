@@ -1,0 +1,14 @@
+:root {
+  --ifm-color-primary: #7c5cff;
+  --ifm-color-primary-dark: #6a4ae0;
+  --ifm-color-primary-darker: #5f3fd4;
+  --ifm-color-primary-darkest: #4f31b8;
+  --ifm-color-primary-light: #8f74ff;
+  --ifm-color-primary-lighter: #9c85ff;
+  --ifm-color-primary-lightest: #b3a1ff;
+  --ifm-font-family-base: 'Inter', system-ui, -apple-system, sans-serif;
+}
+[data-theme='dark'] {
+  --ifm-background-color: #0e1118;
+  --ifm-navbar-background-color: #141a26;
+}

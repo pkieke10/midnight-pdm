@@ -1,0 +1,86 @@
+---
+title: Using Midnight PDM
+description: Daily workflow, file states, locking, CLI & GUI reference
+---
+
+## Daily workflow
+
+1. Browse to your vault folder and edit files as usual. The daemon detects
+   saves (~1s debounce), chunks + hashes them, uploads only missing chunks,
+   and commits a new version automatically.
+2. Right-click → **PDM → Lock File(s)** to check out (others see it
+   read-only). **Unlock & Sync** checks back in.
+3. Or use `pdm-ui` for a dashboard of every file's state, `pdm-cli` for
+   scripting, or the **web UI** at `http://<server>:8443/ui`.
+
+## File states
+
+| State | Icon | Meaning |
+|---|---|---|
+| `SYNCED` | ✓ | Local file matches latest server version |
+| `LOCAL_MODIFIED` | ● | Edits not yet committed (auto-syncs, or queues offline) |
+| `SYNCING` | ↻ | Upload/download in progress |
+| `CONFLICT` | ⚠ | Remote change collided — your copy preserved as `name.conflict-<user>-<ts>.<ext>` |
+| `LOCKED_OTHER` | 🔒 | Someone else holds the lock; local file is read-only |
+| `ERROR` | ✗ | Last sync failed — see `last_error` |
+
+## Locking semantics
+
+- Server-side **leases** with TTL (default 2h) refreshed by daemon
+  heartbeats — crashed workstations never wedge files.
+- Locking makes *your* copy writable; a conflicting lock makes it read-only
+  (`chmod a-w` / `FILE_ATTRIBUTE_READONLY`).
+- `auto_lock_extensions` in `client.toml` auto-checks-out files on edit
+  (e.g. `.sldprt`, `.sldasm`).
+
+## Desktop app (`pdm-ui`, Slint)
+
+- **Header:** daemon status, vault path, pending offline actions, and
+  **Sync Now / Check for Updates / Setup** buttons.
+- **File table:** state icon, version, lock owner, path. Click a row to
+  select; per-row **lock / unlock / hist** buttons act on that file.
+- **Bottom bar:** Lock selected, Unlock & Sync, History, **Refresh**,
+  **Reset & Pull**.
+- **Refresh** reconciles disk vs. tracked state — propagates deletes made
+  while the daemon was down and commits untracked files.
+- **Reset & Pull** deletes all local vault files and re-downloads the full
+  server state (use Refresh first; Reset loses uncommitted local work).
+- History dialog offers per-version **Restore**.
+
+## Web UI (`/ui`)
+
+React app embedded in `pdm-server`: Vaults, Files (search/sort, download any
+version, text preview, history), Locks (incl. admin force-unlock), Users
+(admin create + one-time tokens), Account (password & session tokens).
+Live-updates over SSE.
+
+## CLI reference
+
+```bash
+pdm-cli status                     # daemon + connection status
+pdm-cli files                      # all tracked files & states
+pdm-cli lock <path> [<path>...]    # check out (vault-relative paths)
+pdm-cli unlock <path> [...]        # check in; commits dirty files first
+pdm-cli unlock --no-commit <path>  # release lock without committing
+pdm-cli force-unlock <path>        # admin: break someone else's lock
+pdm-cli sync [paths...]            # force sync now (default: all dirty)
+pdm-cli history <path>             # version list
+pdm-cli restore <path> <version>   # write an old version back
+pdm-cli socket                     # print the local IPC socket path
+```
+
+Paths are **vault-relative** with forward slashes, e.g.
+`Assemblies/Chassis/UpperArm.sldasm`.
+
+## Ignored files
+
+Never synced: `~$*`, `*.tmp`, `*.swp`, `*.bak`, `*.orig`, `*~`, `.pdm/**`,
+`*.pdm-tmp*`, `.git/**`, `.svn/**`, `target/**`, `node_modules/**`,
+`.DS_Store`, `Thumbs.db`, `desktop.ini`. Extend via `ignore_patterns` in
+`client.toml`.
+
+## Version history & restore
+
+Every commit is an immutable, content-addressed snapshot. History is visible
+in `pdm-ui`, `pdm-cli history`, and the web UI; restore writes the chosen
+version back as a new head — history is never rewritten.
