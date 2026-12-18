@@ -400,6 +400,14 @@ impl PdmApp {
         }
     }
 
+    fn do_refresh(&mut self) {
+        self.ipc.call(Request::RefreshVault);
+    }
+
+    fn do_reset(&mut self) {
+        self.ipc.call(Request::ResetVault);
+    }
+
     fn do_history(&mut self) {
         if let Some(p) = self.selected.clone() {
             self.show_history_for = Some(p.clone());
@@ -540,6 +548,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     wire!(on_do_lock, do_lock);
     wire!(on_do_unlock, do_unlock);
     wire!(on_do_history, do_history);
+    wire!(on_do_refresh, do_refresh);
+    wire!(on_do_reset, do_reset);
     wire!(on_do_restore, do_restore, i32);
     wire!(on_do_close_history, do_close_history);
     wire!(on_row_clicked, row_clicked, SharedString);

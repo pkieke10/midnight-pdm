@@ -123,6 +123,11 @@ pub enum Request {
     SyncNow {
         paths: Option<Vec<String>>,
     },
+    /// Reconcile disk vs tracked state (missed deletes, untracked files),
+    /// then pull remote changes.
+    RefreshVault,
+    /// Delete all local vault files and re-download everything from server.
+    ResetVault,
     ForceUnlock {
         path: String,
         reason: String,
@@ -186,6 +191,8 @@ mod tests {
                 commit_if_dirty: true,
             },
             Request::SyncNow { paths: None },
+            Request::RefreshVault,
+            Request::ResetVault,
             Request::ForceUnlock {
                 path: "p".into(),
                 reason: "r".into(),

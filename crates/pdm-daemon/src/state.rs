@@ -254,6 +254,14 @@ impl StateDb {
         Ok(rows)
     }
 
+    /// Drop all per-vault tracking (used by Reset & Pull).
+    pub fn wipe_local_files(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM local_files", [])?;
+        conn.execute("DELETE FROM pending_actions", [])?;
+        Ok(())
+    }
+
     pub fn delete_file_row(&self, rel_path: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

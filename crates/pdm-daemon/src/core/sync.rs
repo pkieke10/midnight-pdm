@@ -207,6 +207,98 @@ impl Daemon {
         summary
     }
 
+    /// Regular files currently on disk under the vault (ignore rules applied).
+    fn vault_files_on_disk(&self) -> Vec<RelPath> {
+        let ignore =
+            match pdm_core::ignore::IgnoreMatcher::new(self.cfg.effective_ignore_patterns()) {
+                Ok(i) => i,
+                Err(_) => return vec![],
+            };
+        let root = self.vault_path().to_path_buf();
+        let mut out = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if !p.is_file() {
+                    continue;
+                }
+                if let Some(rel) = RelPath::from_fs_path(&root, &p) {
+                    if !ignore.is_ignored(rel.as_str()) {
+                        out.push(rel);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Reconcile disk vs tracked state: propagate deletes the watcher missed
+    /// while the daemon was down, commit untracked/changed files, then pull
+    /// remote changes. Fixes stale listings after offline edits.
+    pub async fn reconcile_vault(&self) -> Result<SyncSummaryDto> {
+        let mut summary = SyncSummaryDto::default();
+        for f in self.state.list_files().unwrap_or_default() {
+            let Ok(rel) = RelPath::new(&f.rel_path) else {
+                continue;
+            };
+            if !self.fs_path(&rel).exists() {
+                match self.handle_local_delete(&rel).await {
+                    Ok(()) => summary.committed += 1,
+                    Err(e) => summary.errors.push(format!("{}: {e}", f.rel_path)),
+                }
+            }
+        }
+        for rel in self.vault_files_on_disk() {
+            // on_path_changed logs its own errors; nothing to collect here
+            self.on_path_changed(&rel, false).await;
+        }
+        if let Err(e) = self.process_pending().await {
+            summary.errors.push(format!("pending: {e}"));
+        }
+        match self.poll_changes().await {
+            Ok(n) => summary.downloaded = n,
+            Err(e) => summary.errors.push(format!("pull: {e}")),
+        }
+        Ok(summary)
+    }
+
+    /// Wipe every local vault file and tracking row, then replay the server
+    /// change log so the vault mirrors the server exactly.
+    pub async fn reset_vault(&self) -> Result<SyncSummaryDto> {
+        let root = self.vault_path().to_path_buf();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        self.state.wipe_local_files()?;
+        self.state.meta_set("last_seq", "0")?;
+        // replay the whole change log (paginated at 500 events per poll)
+        for _ in 0..50 {
+            if self.poll_changes().await? == 0 {
+                break;
+            }
+        }
+        Ok(SyncSummaryDto::default())
+    }
+
     /// Poll server change log and apply events.
     pub async fn poll_changes(&self) -> Result<usize> {
         let since: i64 = self

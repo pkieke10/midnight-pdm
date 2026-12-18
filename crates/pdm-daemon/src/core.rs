@@ -190,6 +190,20 @@ impl Daemon {
                 commit_if_dirty,
             } => Response::UnlockBatch(self.unlock_files(paths, *commit_if_dirty).await),
             Request::SyncNow { paths } => Response::SyncSummary(self.sync_now(paths.clone()).await),
+            Request::RefreshVault => Response::SyncSummary(match self.reconcile_vault().await {
+                Ok(s) => s,
+                Err(e) => SyncSummaryDto {
+                    errors: vec![e.to_string()],
+                    ..Default::default()
+                },
+            }),
+            Request::ResetVault => Response::SyncSummary(match self.reset_vault().await {
+                Ok(s) => s,
+                Err(e) => SyncSummaryDto {
+                    errors: vec![e.to_string()],
+                    ..Default::default()
+                },
+            }),
             Request::ForceUnlock { path, reason } => {
                 Response::OperationResult(self.force_unlock(path, reason).await)
             }

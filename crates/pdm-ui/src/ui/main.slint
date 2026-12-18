@@ -57,6 +57,8 @@ export component MainWindow inherits Window {
     callback do-lock();
     callback do-unlock();
     callback do-history();
+    callback do-refresh();
+    callback do-reset();
     callback do-restore(int);
     callback do-close-history();
     callback row-clicked(string);
@@ -176,6 +178,10 @@ export component MainWindow inherits Window {
                         border-width: 1px;
                         border-color: row.path == root.selected-path ? #3b4a6b : #1d2637;
 
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.row-clicked(row.path); }
+                        }
                         HorizontalLayout {
                             padding-left: 10px; padding-right: 8px;
                             spacing: 14px;
@@ -216,25 +222,24 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 4px;
                                 Button {
+                                    vertical-stretch: 0;
                                     text: "lock";
-                                                    height: 22px;
+                                    height: 22px;
                                     clicked => { root.row-lock(row.path); }
                                 }
                                 Button {
+                                    vertical-stretch: 0;
                                     text: "unlock";
-                                                    height: 22px;
+                                    height: 22px;
                                     clicked => { root.row-unlock(row.path); }
                                 }
                                 Button {
+                                    vertical-stretch: 0;
                                     text: "hist";
-                                                    height: 22px;
+                                    height: 22px;
                                     clicked => { root.row-history(row.path); }
                                 }
                             }
-                        }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.row-clicked(row.path); }
                         }
                     }
                 }
@@ -264,6 +269,14 @@ export component MainWindow inherits Window {
                         text: "History";
                         enabled: root.selected-path != "";
                         clicked => { root.do-history(); }
+                    }
+                    Button {
+                        text: "Refresh";
+                        clicked => { root.do-refresh(); }
+                    }
+                    Button {
+                        text: "Reset & Pull";
+                        clicked => { root.do-reset(); }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Text {
@@ -315,8 +328,9 @@ export component MainWindow inherits Window {
                         Text { text: "v\{v.version}"; color: #7dd3fc; width: 50px; }
                         Text { text: v.label; color: #c6cede; horizontal-stretch: 1; overflow: elide; }
                         Button {
+                            vertical-stretch: 0;
                             text: "Restore";
-                                    height: 24px;
+                            height: 24px;
                             clicked => { root.do-restore(v.version); }
                         }
                     }
