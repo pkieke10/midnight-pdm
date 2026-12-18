@@ -10,6 +10,11 @@ const sidebars: SidebarsConfig = {
       items: ['install/server-ubuntu', 'install/server-windows', 'install/client'],
     },
     'usage',
+    {
+      type: 'category',
+      label: 'Project',
+      items: ['about/architecture', 'contributing/guidelines'],
+    },
     'troubleshooting',
     'uninstall',
   ],
