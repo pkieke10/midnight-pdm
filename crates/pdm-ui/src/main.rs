@@ -523,11 +523,68 @@ impl PdmApp {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Log to `<config dir>/pdm-ui.log` (GUI apps have no console on Windows,
+/// so stderr tracing is invisible there). Rotates at ~1 MiB.
+fn init_file_log() {
+    let dir = config::config_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("pdm-ui.log");
+    if std::fs::metadata(&path)
+        .map(|m| m.len() > 1_000_000)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::rename(&path, dir.join("pdm-ui.log.1"));
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+
+    // panic hook -> same log file
+    let panic_path = path.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&panic_path)
+        {
+            let _ = writeln!(f, "PANIC: {info}");
+        }
+    }));
+
+    #[derive(Clone)]
+    struct FileMakeWriter(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
+    impl std::io::Write for FileMakeWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.lock().unwrap().flush()
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileMakeWriter {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
     tracing_subscriber::fmt()
-        .with_env_filter("warn")
-        .with_writer(std::io::stderr)
+        .with_env_filter("info")
+        .with_writer(FileMakeWriter(std::sync::Arc::new(std::sync::Mutex::new(
+            file,
+        ))))
         .init();
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    init_file_log();
 
     let ui = MainWindow::new()?;
     let app = Rc::new(RefCell::new(PdmApp::new(ui.as_weak().upgrade().unwrap())));
