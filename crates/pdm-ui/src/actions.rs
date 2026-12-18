@@ -6,6 +6,44 @@ use crate::update;
 use crate::UiMsg;
 use std::path::{Path, PathBuf};
 
+/// Normalize a user-entered server URL: trim whitespace and trailing slashes.
+pub(crate) fn server_base(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_string()
+}
+
+/// Extract `(id, name)` vault entries from a `GET /vaults` JSON array.
+/// Malformed entries are skipped rather than aborting the whole list.
+pub(crate) fn parse_vault_list(v: &serde_json::Value) -> Vec<(String, String)> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|o| {
+                    Some((
+                        o.get("id")?.as_str()?.to_string(),
+                        o.get("name")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Validate wizard sign-in fields before spawning network work.
+pub(crate) fn validate_auth_inputs(
+    server: &str,
+    user: &str,
+    token: &str,
+    pass: &str,
+) -> Result<(), &'static str> {
+    if server.is_empty() || user.is_empty() {
+        return Err("server URL and username required");
+    }
+    if token.is_empty() && pass.is_empty() {
+        return Err("enter a password or API token");
+    }
+    Ok(())
+}
+
 impl PdmApp {
     pub(crate) fn wizard_authenticate(&mut self) {
         if self.wiz_busy {
@@ -15,12 +53,8 @@ impl PdmApp {
         let user = self.wiz_user.trim().to_string();
         let pass = self.wiz_pass.clone();
         let token = self.wiz_token.trim().to_string();
-        if server.is_empty() || user.is_empty() {
-            self.status_msg = "server URL and username required".into();
-            return;
-        }
-        if token.is_empty() && pass.is_empty() {
-            self.status_msg = "enter a password or API token".into();
+        if let Err(msg) = validate_auth_inputs(&server, &user, &token, &pass) {
+            self.status_msg = msg.into();
             return;
         }
         self.wiz_busy = true;
@@ -74,22 +108,7 @@ impl PdmApp {
         spawn_http(tx, move || {
             let base = format!("{server}/api/v1");
             match api_json("GET", &format!("{base}/vaults"), Some(&token), None) {
-                Ok(v) => {
-                    let list: Vec<(String, String)> = v
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|o| {
-                                    Some((
-                                        o.get("id")?.as_str()?.to_string(),
-                                        o.get("name")?.as_str()?.to_string(),
-                                    ))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    UiMsg::Vaults(list)
-                }
+                Ok(v) => UiMsg::Vaults(parse_vault_list(&v)),
                 Err(e) => UiMsg::Error(e),
             }
         });
@@ -139,13 +158,18 @@ impl PdmApp {
     // ---------- auto-updater ----------
 
     pub(crate) fn check_updates(&mut self) {
-        let server = self.cfg.server_url.trim_end_matches('/').to_string();
+        let server = server_base(&self.cfg.server_url);
         let token = self.cfg.token.clone();
         if server.is_empty() || token.is_empty() {
             self.update_msg = "not configured".into();
+            self.dirty = true;
             return;
         }
+        // Clear stale update info on new check
+        self.update_info = None;
+        self.update_dl = None;
         self.update_msg = "checking…".into();
+        self.dirty = true;
         let tx = self.inbox_tx.clone();
         spawn_http(tx, move || {
             match api_json(
@@ -155,17 +179,27 @@ impl PdmApp {
                 None,
             ) {
                 Ok(v) => UiMsg::UpdateCheck(v),
-                Err(e) => UiMsg::Error(format!("update check: {e}")),
+                Err(e) => UiMsg::UpdateError(format!("update check: {e}")),
             }
         });
     }
 
     /// Download the platform package, then apply_update() takes over.
     pub(crate) fn start_update_download(&mut self) {
-        let Some((url, tag)) = self.update_dl.clone() else {
+        let Some(info) = &self.update_info else {
             return;
         };
+        // Pick the platform asset; if none matches, show an error in the dialog
+        let Some(asset) = update::pick_asset(info) else {
+            self.update_msg = "no matching platform asset for this release".into();
+            self.dirty = true;
+            return;
+        };
+        let tag = info.tag.clone();
+        let url = asset.url.clone();
+        self.update_dl = Some((url.clone(), tag.clone()));
         self.update_msg = format!("downloading {tag}…");
+        self.dirty = true;
         let tx = self.inbox_tx.clone();
         let fname = if cfg!(windows) {
             "pdm-update.zip"
@@ -186,7 +220,7 @@ impl PdmApp {
             })();
             match r {
                 Ok(p) => UiMsg::UpdateFile { path: p, tag },
-                Err(e) => UiMsg::Error(format!("download: {e}")),
+                Err(e) => UiMsg::UpdateError(format!("download: {e}")),
             }
         });
     }
@@ -198,11 +232,15 @@ impl PdmApp {
             Ok(e) => e,
             Err(e) => {
                 self.update_msg = format!("update failed: {e}");
+                self.update_dl = None;
+                self.dirty = true;
                 return;
             }
         };
         let Some(exe_dir) = exe.parent().map(|p| p.to_path_buf()) else {
             self.update_msg = "update failed: no exe dir".into();
+            self.update_dl = None;
+            self.dirty = true;
             return;
         };
         let work = std::env::temp_dir()
@@ -214,13 +252,19 @@ impl PdmApp {
         {
             Ok(_) => {
                 self.update_msg = format!("installing {tag} — restarting…");
+                self.update_dl = None;
+                self.dirty = true;
                 // give the UI a moment to paint, then exit for the swap
                 std::thread::spawn(|| {
                     std::thread::sleep(std::time::Duration::from_millis(800));
                     std::process::exit(0);
                 });
             }
-            Err(e) => self.update_msg = format!("update failed: {e}"),
+            Err(e) => {
+                self.update_msg = format!("update failed: {e}");
+                self.update_dl = None;
+                self.dirty = true;
+            }
         }
     }
 
@@ -258,5 +302,61 @@ impl PdmApp {
             }
             Err(e) => self.status_msg = format!("daemon start failed: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_base_trims_whitespace_and_trailing_slashes() {
+        assert_eq!(
+            server_base(" https://pdm.lan:8443/// "),
+            "https://pdm.lan:8443"
+        );
+        assert_eq!(
+            server_base("http://127.0.0.1:8443"),
+            "http://127.0.0.1:8443"
+        );
+        assert_eq!(server_base("   "), "");
+    }
+
+    #[test]
+    fn vault_list_parsing_skips_malformed_entries() {
+        let v = serde_json::json!([
+            {"id": "v1", "name": "main"},
+            {"id": "v2"},
+            {"name": "orphan"},
+            {"id": 3, "name": "wrong-type"},
+            {"id": "v3", "name": "engineering"}
+        ]);
+        assert_eq!(
+            parse_vault_list(&v),
+            vec![
+                ("v1".to_string(), "main".to_string()),
+                ("v3".to_string(), "engineering".to_string())
+            ]
+        );
+        assert!(parse_vault_list(&serde_json::json!({"objects": []})).is_empty());
+        assert!(parse_vault_list(&serde_json::Value::Null).is_empty());
+    }
+
+    #[test]
+    fn auth_input_validation_messages() {
+        assert_eq!(
+            validate_auth_inputs("", "user", "tok", ""),
+            Err("server URL and username required")
+        );
+        assert_eq!(
+            validate_auth_inputs("http://s", "", "tok", ""),
+            Err("server URL and username required")
+        );
+        assert_eq!(
+            validate_auth_inputs("http://s", "user", "", ""),
+            Err("enter a password or API token")
+        );
+        assert_eq!(validate_auth_inputs("http://s", "user", "tok", ""), Ok(()));
+        assert_eq!(validate_auth_inputs("http://s", "user", "", "pw"), Ok(()));
     }
 }

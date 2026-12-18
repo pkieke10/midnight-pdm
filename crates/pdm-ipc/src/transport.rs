@@ -133,11 +133,7 @@ where
                 let h = handler.clone();
                 std::thread::spawn(move || {
                     let mut stream = stream;
-                    loop {
-                        let frame = match read_frame(&mut stream) {
-                            Ok(f) => f,
-                            Err(_) => break,
-                        };
+                    while let Ok(frame) = read_frame(&mut stream) {
                         let req: Request = match serde_json::from_slice(&frame) {
                             Ok(r) => r,
                             Err(e) => {

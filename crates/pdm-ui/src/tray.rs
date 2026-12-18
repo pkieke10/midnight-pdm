@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Keeps the tray icon alive and services its events on a dedicated
-/// thread — egui's update loop stops repainting while the window is
+/// thread — the Slint/winit event loop stops processing messages while the window is
 /// hidden, so tray clicks must not depend on it.
 pub struct Tray {
     _icon: TrayIcon,
@@ -36,7 +36,7 @@ impl Tray {
             .build()
             .ok()?;
 
-        // Event loop on its own thread (egui stops repainting while the
+        // Event loop on its own thread (winit stops processing while the
         // window is hidden, so tray events can't wait for update()).
         let hwnd2 = hwnd.clone();
         std::thread::spawn(move || loop {

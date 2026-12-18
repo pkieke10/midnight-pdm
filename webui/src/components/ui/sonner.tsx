@@ -4,12 +4,13 @@ export function Toaster() {
   return (
     <SonnerToaster
       theme="dark"
-      position="top-right"
+      position="bottom-right"
       toastOptions={{
         style: {
-          background: 'hsl(240 8% 9%)',
-          border: '1px solid hsl(240 4% 16%)',
-          color: 'hsl(0 0% 92%)',
+          background: 'hsl(217 32% 10%)',
+          border: '1px solid hsl(216 26% 20%)',
+          color: 'hsl(212 36% 93%)',
+          boxShadow: '0 18px 40px -18px hsl(0 0% 0% / 0.8)',
         },
       }}
     />

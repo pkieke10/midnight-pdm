@@ -9,6 +9,44 @@ use pdm_core::path::RelPath;
 use super::dto::{CommitManifestReq, CommitManifestResp};
 use super::{err, notify, resolve_vault, AppState, AuthUser};
 
+/// Structural validation of a client-supplied manifest before it is stored.
+/// Keeps malformed hashes out of header values and verifies that chunks
+/// tile the declared file size exactly.
+fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
+    if manifest.schema_version != 1 {
+        return Err("unsupported schema_version".into());
+    }
+    RelPath::new(&manifest.rel_path).map_err(|e| format!("invalid rel_path: {e}"))?;
+    if !pdm_core::hash::is_blake3_hex(&manifest.file_hash) {
+        return Err("invalid file_hash".into());
+    }
+    let mut expected_offset = 0u64;
+    for chunk in &manifest.chunks {
+        if !pdm_core::hash::is_blake3_hex(&chunk.hash) {
+            return Err(format!("invalid chunk hash: {:?}", chunk.hash));
+        }
+        if chunk.len == 0 {
+            return Err("empty chunk entry".into());
+        }
+        if chunk.offset != expected_offset {
+            return Err(format!(
+                "non-contiguous chunk offset: expected {expected_offset}, got {}",
+                chunk.offset
+            ));
+        }
+        expected_offset = expected_offset
+            .checked_add(chunk.len)
+            .ok_or_else(|| "chunk lengths overflow".to_string())?;
+    }
+    if manifest.file_size != expected_offset {
+        return Err(format!(
+            "file_size {} does not match chunk total {expected_offset}",
+            manifest.file_size
+        ));
+    }
+    Ok(())
+}
+
 pub async fn commit_manifest(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -16,12 +54,7 @@ pub async fn commit_manifest(
 ) -> Result<Json<CommitManifestResp>, (StatusCode, String)> {
     let manifest: Manifest = serde_json::from_value(req.manifest)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    if manifest.schema_version != 1 {
-        return Err((StatusCode::BAD_REQUEST, "unsupported schema_version".into()));
-    }
-    // Reject path traversal / absolute paths before they enter the change log.
-    RelPath::new(&manifest.rel_path)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid rel_path: {e}")))?;
+    validate_manifest(&manifest).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let vault_id = resolve_vault(&state, &manifest.vault_id)?;
 
     // All referenced chunks must exist.
@@ -74,4 +107,88 @@ pub async fn commit_manifest(
         version,
         manifest_hash,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pdm_core::manifest::{ChunkEntry, ChunkerInfo};
+
+    fn manifest() -> Manifest {
+        Manifest {
+            schema_version: 1,
+            vault_id: "v".into(),
+            rel_path: "Parts/Bracket.sldprt".into(),
+            version: 0,
+            parent_manifest_hash: String::new(),
+            file_hash: "a".repeat(64),
+            file_size: 30,
+            chunker: ChunkerInfo {
+                algorithm: "fastcdc-v2020".into(),
+                min_bytes: 1,
+                avg_bytes: 2,
+                max_bytes: 3,
+            },
+            chunks: vec![
+                ChunkEntry {
+                    hash: "b".repeat(64),
+                    offset: 0,
+                    len: 10,
+                },
+                ChunkEntry {
+                    hash: "c".repeat(64),
+                    offset: 10,
+                    len: 20,
+                },
+            ],
+            author: "u".into(),
+            device_id: "d".into(),
+            timestamp_unix: 0,
+            comment: String::new(),
+        }
+    }
+
+    #[test]
+    fn accepts_valid_manifest() {
+        assert!(validate_manifest(&manifest()).is_ok());
+    }
+
+    #[test]
+    fn accepts_empty_file_manifest() {
+        let mut m = manifest();
+        m.chunks.clear();
+        m.file_size = 0;
+        assert!(validate_manifest(&m).is_ok());
+    }
+
+    #[test]
+    fn rejects_structural_problems() {
+        let mut m = manifest();
+        m.schema_version = 2;
+        assert!(validate_manifest(&m).is_err());
+
+        let mut m = manifest();
+        m.rel_path = "../escape".into();
+        assert!(validate_manifest(&m).is_err());
+
+        let mut m = manifest();
+        m.file_hash = "not-a-hash".into();
+        assert!(validate_manifest(&m).is_err());
+
+        let mut m = manifest();
+        m.chunks[0].hash = "../bad".into();
+        assert!(validate_manifest(&m).is_err());
+
+        let mut m = manifest();
+        m.chunks[1].offset = 11;
+        assert!(validate_manifest(&m).is_err());
+
+        let mut m = manifest();
+        m.file_size = 29;
+        assert!(validate_manifest(&m).is_err());
+
+        let mut m = manifest();
+        m.chunks[0].len = 0;
+        assert!(validate_manifest(&m).is_err());
+    }
 }

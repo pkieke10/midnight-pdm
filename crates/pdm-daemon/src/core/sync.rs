@@ -17,9 +17,20 @@ impl Daemon {
         match event_type {
             "UPSERT_VERSION" => {
                 let version = payload.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
-                // Skip if we already have this version synced.
+                // Skip only if we already have this exact version and its
+                // file hash on disk (not merely the version number, which
+                // could hide a local replacement or a missed write).
                 if let Some(f) = self.state.get_file(rel.as_str())? {
-                    if f.synced_version == version && version > 0 {
+                    let hash_matches = payload
+                        .get("file_hash")
+                        .and_then(|v| v.as_str())
+                        .map(|h| f.local_hash.as_deref() == Some(h))
+                        .unwrap_or(true);
+                    if f.synced_version == version
+                        && version > 0
+                        && hash_matches
+                        && self.fs_path(&rel).exists()
+                    {
                         return Ok(());
                     }
                 }
@@ -27,10 +38,10 @@ impl Daemon {
                 self.apply_manifest(&rel, &manifest, version).await
             }
             "DELETE" => self.apply_delete(&rel).await,
-            "LOCK_ACQUIRED" | "LOCK_RELEASED" => {
-                let _ = self.refresh_lock_state(&rel).await;
-                Ok(())
-            }
+            "LOCK_ACQUIRED" | "LOCK_RELEASED" => self
+                .refresh_lock_state(&rel)
+                .await
+                .context("refreshing lock state"),
             _ => Ok(()),
         }
     }
@@ -123,6 +134,13 @@ impl Daemon {
         ));
         pdm_core::cas::assemble_to_file(&self.cas, manifest, &tmp)
             .context("assembling file from chunks")?;
+        // If the file is read-only because another device locked it (or
+        // because the OS still carries a stale read-only flag after a lock
+        // release), clear that flag before replacing it. Windows refuses to
+        // rename over a read-only target.
+        if fs.exists() {
+            set_writable(&fs, true)?;
+        }
         std::fs::rename(&tmp, &fs)?;
 
         // update mtime/hash bookkeeping
@@ -141,6 +159,16 @@ impl Daemon {
             manifest.file_size as i64,
             mtime_ns,
         )?;
+        // The writer may still hold an active lock after committing; keep
+        // the file read-only on other devices until LOCK_RELEASED arrives.
+        let locked_elsewhere = existing.as_ref().is_some_and(|f| {
+            f.lock_expires_at.is_some_and(|exp| exp > now())
+                && f.locked_by_user.is_some()
+                && !f.is_locked_by_me
+        });
+        if locked_elsewhere {
+            enforce_readonly(&fs, true)?;
+        }
         tracing::info!(path = %rel, version, "applied remote version");
         Ok(())
     }
@@ -166,6 +194,7 @@ impl Daemon {
                     return Ok(());
                 }
             }
+            set_writable(&fs, true)?;
             let _ = std::fs::remove_file(&fs);
         }
         self.state.delete_file_row(rel.as_str())?;
@@ -284,6 +313,7 @@ impl Daemon {
                 if p.is_dir() {
                     stack.push(p);
                 } else if p.is_file() {
+                    let _ = set_writable(&p, true);
                     let _ = std::fs::remove_file(&p);
                 }
             }
@@ -307,20 +337,41 @@ impl Daemon {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let changes = self.client.changes(since).await?;
-        let mut max_seq = since;
+        let mut last_applied = since;
+        let mut applied = 0usize;
         for c in &changes {
-            max_seq = max_seq.max(c.seq);
-            if let Err(e) = self
+            match self
                 .apply_change(&c.rel_path, &c.event_type, &c.payload)
                 .await
             {
-                tracing::warn!(path = %c.rel_path, event = %c.event_type, "apply change failed: {e:#}");
+                Ok(()) => {
+                    last_applied = last_applied.max(c.seq);
+                    applied += 1;
+                }
+                Err(e) => {
+                    // Persist only the contiguous prefix that succeeded so
+                    // this event is retried on the next poll/sync (including
+                    // after permissions are repaired or chunks are available).
+                    if last_applied > since {
+                        self.state.meta_set("last_seq", &last_applied.to_string())?;
+                    }
+                    tracing::warn!(
+                        path = %c.rel_path,
+                        event = %c.event_type,
+                        seq = c.seq,
+                        "apply change failed: {e:#}"
+                    );
+                    return Err(e.context(format!(
+                        "apply {} for {} (seq {})",
+                        c.event_type, c.rel_path, c.seq
+                    )));
+                }
             }
         }
-        if max_seq > since {
-            self.state.meta_set("last_seq", &max_seq.to_string())?;
+        if last_applied > since {
+            self.state.meta_set("last_seq", &last_applied.to_string())?;
         }
-        Ok(changes.len())
+        Ok(applied)
     }
 
     /// Retry queued offline actions (COMMIT_FILE etc).

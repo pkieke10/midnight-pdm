@@ -807,3 +807,653 @@ async fn password_login_rate_limited() {
     .await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
 }
+
+// ---------- additional coverage: validation, zstd, limits, locks ----------
+
+async fn put_chunk_with_codec(
+    app: &TestApp,
+    token: &str,
+    hash: &str,
+    codec: &str,
+    body: &[u8],
+) -> StatusCode {
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/api/v1/chunks/{hash}?codec={codec}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    tower::ServiceExt::oneshot(app.router.clone(), req)
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn chunk_upload_zstd_roundtrip_and_validation() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let content = b"compressible chunk data ".repeat(40);
+    let hash = blake3::hash(&content).to_hex().to_string();
+    let compressed = zstd::stream::encode_all(&content[..], 3).unwrap();
+
+    assert_eq!(
+        put_chunk_with_codec(&app, &admin, &hash, "zstd", &compressed).await,
+        StatusCode::CREATED
+    );
+    let (s, body) = call_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chunks/{hash}"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body.as_ref(), compressed.as_slice());
+
+    // Invalid inputs are rejected.
+    assert_eq!(
+        put_chunk_with_codec(&app, &admin, &hash, "bogus", &compressed).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        put_chunk_with_codec(&app, &admin, &hash, "none", &[]).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        put_chunk_with_codec(&app, &admin, "not-a-hash", "none", b"x").await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        put_chunk_with_codec(&app, &admin, &"a".repeat(64), "none", b"x").await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        put_chunk_with_codec(&app, &admin, &hash, "zstd", b"not zstd").await,
+        StatusCode::BAD_REQUEST
+    );
+    let (s, _) = call_raw(&app, Method::GET, "/api/v1/chunks/not-a-hash", Some(&admin)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn manifest_validation_rejects_malformed_layouts() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let content = b"abc".to_vec();
+    let hash = put_chunk_raw(&app, &admin, &content).await;
+
+    // Bad file hash.
+    let mut m = sample_manifest("main", "x.txt", &content, &hash);
+    m["file_hash"] = serde_json::json!("not-a-hash");
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Chunk length does not add up to file_size.
+    let mut m = sample_manifest("main", "x.txt", &content, &hash);
+    m["chunks"][0]["len"] = serde_json::json!(2);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Invalid chunk hash.
+    let mut m = sample_manifest("main", "x.txt", &content, &hash);
+    m["chunks"][0]["hash"] = serde_json::json!("../escape");
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Unsupported schema.
+    let mut m = sample_manifest("main", "x.txt", &content, &hash);
+    m["schema_version"] = serde_json::json!(2);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn zstd_committed_file_previews_and_downloads() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let content = b"zstd stored preview text\n".repeat(10);
+    let hash = blake3::hash(&content).to_hex().to_string();
+    let compressed = zstd::stream::encode_all(&content[..], 3).unwrap();
+    assert_eq!(
+        put_chunk_with_codec(&app, &admin, &hash, "zstd", &compressed).await,
+        StatusCode::CREATED
+    );
+    let m = sample_manifest("main", "docs/z.txt", &content, &hash);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, body) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/preview?vault_id=main&path=docs/z.txt",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body.as_ref(), content.as_slice());
+
+    let (s, body) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/download?vault_id=main&path=docs/z.txt",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body.as_ref(), content.as_slice());
+}
+
+#[tokio::test]
+async fn changes_respect_since_and_limit() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let content = b"change log data".to_vec();
+    let h = put_chunk_raw(&app, &admin, &content).await;
+    for _ in 0..3 {
+        let m = sample_manifest("main", "log.txt", &content, &h);
+        let (s, _) = call(
+            &app,
+            Method::POST,
+            "/api/v1/manifests/commit",
+            Some(&admin),
+            Some(serde_json::json!({"manifest": m})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    let (s, all) = call(
+        &app,
+        Method::GET,
+        "/api/v1/changes?vault_id=main&since_seq=0",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let arr = all.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    let first_seq = arr[0]["seq"].as_i64().unwrap();
+    let last_seq = arr[2]["seq"].as_i64().unwrap();
+
+    let (s, limited) = call(
+        &app,
+        Method::GET,
+        "/api/v1/changes?vault_id=main&since_seq=0&limit=1",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(limited.as_array().unwrap().len(), 1);
+
+    let (s, after) = call(
+        &app,
+        Method::GET,
+        &format!("/api/v1/changes?vault_id=main&since_seq={first_seq}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let after = after.as_array().unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after.last().unwrap()["seq"].as_i64().unwrap(), last_seq);
+}
+
+#[tokio::test]
+async fn delete_file_hides_from_default_listing() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let content = b"delete me".to_vec();
+    let h = put_chunk_raw(&app, &admin, &content).await;
+    let m = sample_manifest("main", "gone.txt", &content, &h);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, _) = call(
+        &app,
+        Method::DELETE,
+        "/api/v1/files?vault_id=main&path=gone.txt",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let (s, files) = call(
+        &app,
+        Method::GET,
+        "/api/v1/files?vault_id=main",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(files.as_array().unwrap().is_empty());
+
+    let (s, files) = call(
+        &app,
+        Method::GET,
+        "/api/v1/files?vault_id=main&include_deleted=true",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(files.as_array().unwrap().len(), 1);
+    assert_eq!(files[0]["is_deleted"], true);
+
+    // History is retained.
+    let (s, versions) = call(
+        &app,
+        Method::GET,
+        "/api/v1/versions?vault_id=main&path=gone.txt",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(versions.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn lock_heartbeat_list_and_readonly_release() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let (_, ro) = call(
+        &app,
+        Method::POST,
+        "/api/v1/admin/users",
+        Some(&admin),
+        Some(serde_json::json!({"username":"ro2","role":"readonly"})),
+    )
+    .await;
+    let rtok = ro["token"].as_str().unwrap();
+
+    let (s, r) = call(
+        &app,
+        Method::POST,
+        "/api/v1/locks/acquire",
+        Some(&admin),
+        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"],"ttl_secs":60,"device_id":"dev-a"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["results"][0]["status"], "granted");
+
+    let (s, locks) = call(
+        &app,
+        Method::GET,
+        "/api/v1/locks?vault_id=main&paths=hb.txt",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let locks = locks.as_array().unwrap();
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0]["path"], "hb.txt");
+    assert_eq!(locks[0]["owner_user"], "admin");
+    assert_eq!(locks[0]["owner_device"], "dev-a");
+
+    let (s, r) = call(
+        &app,
+        Method::POST,
+        "/api/v1/locks/heartbeat",
+        Some(&admin),
+        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"],"device_id":"wrong"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["refreshed"], 0);
+
+    let (s, r) = call(
+        &app,
+        Method::POST,
+        "/api/v1/locks/heartbeat",
+        Some(&admin),
+        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"],"device_id":"dev-a"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["refreshed"], 1);
+
+    // Read-only users cannot release or heartbeat locks.
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/locks/release",
+        Some(rtok),
+        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/locks/heartbeat",
+        Some(rtok),
+        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Owner releases and the lock disappears.
+    let (s, r) = call(
+        &app,
+        Method::POST,
+        "/api/v1/locks/release",
+        Some(&admin),
+        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["results"][0]["status"], "released");
+    let (s, locks) = call(
+        &app,
+        Method::GET,
+        "/api/v1/locks?vault_id=main",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(locks.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn set_password_admin_and_unknown_user() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let (_, bob) = call(
+        &app,
+        Method::POST,
+        "/api/v1/admin/users",
+        Some(&admin),
+        Some(serde_json::json!({"username":"bob2","role":"member"})),
+    )
+    .await;
+    let btok = bob["token"].as_str().unwrap();
+
+    // Non-admin cannot change another user's password.
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/set_password",
+        Some(btok),
+        Some(serde_json::json!({"password":"long-enough-1","username":"admin"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Admin can set another user's password.
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/set_password",
+        Some(&admin),
+        Some(serde_json::json!({"password":"bob-password-2","username":"bob2"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({"username":"bob2","password":"bob-password-2"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v["token"].is_string());
+
+    // Unknown target user -> 404.
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/set_password",
+        Some(&admin),
+        Some(serde_json::json!({"password":"whatever-123","username":"ghost"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn session_ttl_is_clamped() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let (s, v) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/session",
+        Some(&admin),
+        Some(serde_json::json!({"ttl_days": 0})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["expires_in_days"], 1);
+
+    let (s, v) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/session",
+        Some(&admin),
+        Some(serde_json::json!({"ttl_days": 99999})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["expires_in_days"], 3650);
+}
+
+#[tokio::test]
+async fn user_and_vault_input_validation() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/admin/users",
+        Some(&admin),
+        Some(serde_json::json!({"username":"   ","role":"member"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/admin/users",
+        Some(&admin),
+        Some(serde_json::json!({"username":"shorty","role":"member","password":"123"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/vaults",
+        Some(&admin),
+        Some(serde_json::json!({"name":"  "})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn download_headers_version_and_path_sanitizing() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let content = b"header test".to_vec();
+    let h = put_chunk_raw(&app, &admin, &content).await;
+    let m = sample_manifest("main", "Parts/Bracket.sldprt", &content, &h);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/files/download?vault_id=main&path=Parts/Bracket.sldprt")
+        .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app.router.clone(), req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-pdm-version"], "1");
+    assert_eq!(
+        resp.headers()["content-disposition"],
+        "attachment; filename=\"Bracket.sldprt\""
+    );
+    assert_eq!(
+        resp.headers()["x-pdm-file-hash"].to_str().unwrap(),
+        blake3::hash(&content).to_hex().as_str()
+    );
+
+    // Unknown version/file -> 404.
+    let (s, _) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/download?vault_id=main&path=Parts/Bracket.sldprt&version=99",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/preview?vault_id=main&path=nope.txt",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Filename is sanitized before entering the header value.
+    let quote_path = "notes/a\"b.txt";
+    let m = sample_manifest("main", quote_path, &content, &h);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/files/download?vault_id=main&path=notes/a%22b.txt")
+        .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app.router.clone(), req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()["content-disposition"],
+        "attachment; filename=\"a_b.txt\""
+    );
+}
+
+#[tokio::test]
+async fn preview_rejects_files_over_one_mib() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let content = vec![b'a'; 1024 * 1024 + 1];
+    let h = put_chunk_raw(&app, &admin, &content).await;
+    let m = sample_manifest("main", "big.txt", &content, &h);
+    let (s, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(&admin),
+        Some(serde_json::json!({"manifest": m})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/preview?vault_id=main&path=big.txt",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn unknown_vault_and_update_disabled() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let (s, _) = call(
+        &app,
+        Method::GET,
+        "/api/v1/files?vault_id=nope",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(
+        &app,
+        Method::GET,
+        "/api/v1/update/latest",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Missing auth -> 401.
+    let (s, _) = call(&app, Method::GET, "/api/v1/files?vault_id=main", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}

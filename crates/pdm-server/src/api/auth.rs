@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::dto::SetPasswordReq;
-use super::{err, is_admin, token_hash, AppState, AuthUser};
+use super::{err, is_admin, new_token, not_found, token_hash, AppState, AuthUser};
 use crate::db;
 
 #[derive(Deserialize)]
@@ -35,6 +35,7 @@ pub struct LoginResp {
 /// Sessions last 30 days; clients can re-login anytime.
 const SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
 
+/// Hash a password with Argon2id and a random salt.
 pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
     use argon2::password_hash::rand_core::OsRng;
     use argon2::{Argon2, PasswordHasher};
@@ -52,6 +53,15 @@ fn verify_password(hash: &str, password: &str) -> bool {
     Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok()
+}
+
+fn login_guard(
+    state: &AppState,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, (u32, i64)>> {
+    state
+        .login_guard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Optional peer IP — present only when the server was started with
@@ -106,7 +116,7 @@ pub async fn login(
     let ip = peer.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     let guard_key = format!("{}:{}", ip, req.username.to_lowercase());
     {
-        let g = state.login_guard.lock().unwrap();
+        let g = login_guard(&state);
         if let Some((_, until)) = g.get(&guard_key) {
             if *until > db::now() {
                 return Err((
@@ -117,7 +127,7 @@ pub async fn login(
         }
     }
     let fail = |state: &AppState| {
-        let mut g = state.login_guard.lock().unwrap();
+        let mut g = login_guard(state);
         let e = g.entry(guard_key.clone()).or_insert((0, 0));
         e.0 += 1;
         if e.0 >= 5 {
@@ -149,8 +159,8 @@ pub async fn login(
         fail(&state);
         return Err((StatusCode::UNAUTHORIZED, "invalid credentials".into()));
     }
-    state.login_guard.lock().unwrap().remove(&guard_key);
-    let session_token = uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string();
+    login_guard(&state).remove(&guard_key);
+    let session_token = new_token();
     state
         .db
         .create_session(&token_hash(&session_token), &user.id, SESSION_TTL_SECS)
@@ -186,7 +196,7 @@ pub async fn create_session_token(
     Json(req): Json<SessionReq>,
 ) -> Result<Json<SessionResp>, (StatusCode, String)> {
     let days = req.ttl_days.clamp(1, 3650);
-    let token = uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string();
+    let token = new_token();
     state
         .db
         .create_session(&token_hash(&token), &auth.0.id, days * 24 * 3600)
@@ -217,8 +227,38 @@ pub async fn set_password(
     if target != auth.0.username && !is_admin(&auth.0) {
         return Err((StatusCode::FORBIDDEN, "admin only".into()));
     }
+    state
+        .db
+        .user_by_name(&target)
+        .map_err(err)?
+        .ok_or_else(|| not_found("user not found"))?;
     let hash = hash_password(&req.password)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     state.db.set_password_hash(&target, &hash).map_err(err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_hash_roundtrip_and_rejection() {
+        let hash = hash_password("correct-horse-battery").unwrap();
+        assert!(verify_password(&hash, "correct-horse-battery"));
+        assert!(!verify_password(&hash, "wrong-password"));
+        assert!(!verify_password(
+            "not-an-argon2-hash",
+            "correct-horse-battery"
+        ));
+    }
+
+    #[test]
+    fn same_password_gets_unique_salt() {
+        let a = hash_password("same-password").unwrap();
+        let b = hash_password("same-password").unwrap();
+        assert_ne!(a, b);
+        assert!(verify_password(&a, "same-password"));
+        assert!(verify_password(&b, "same-password"));
+    }
 }

@@ -175,6 +175,16 @@ pub fn now() -> i64 {
 }
 
 impl Db {
+    /// Lock the single SQLite connection. A poisoned mutex only means a
+    /// previous holder panicked between statements; SQLite rolled that
+    /// transaction back, so recovering the guard is safe.
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Open (and migrate) the SQLite database at `path`.
     pub fn open(path: &std::path::Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -208,7 +218,7 @@ impl Db {
         role: &str,
         password_hash: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.execute(
             "INSERT INTO users (id, username, token_hash, password_hash, role, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
             params![id, username, token_hash, password_hash, role, now()],
@@ -217,7 +227,7 @@ impl Db {
     }
 
     pub fn password_hash_for(&self, username: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT password_hash FROM users WHERE username = ?1",
             params![username],
@@ -229,7 +239,7 @@ impl Db {
     }
 
     pub fn set_password_hash(&self, username: &str, hash: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.execute(
             "UPDATE users SET password_hash = ?2 WHERE username = ?1",
             params![username, hash],
@@ -240,7 +250,7 @@ impl Db {
     // ---- sessions (web UI password login) ----
 
     pub fn create_session(&self, token_hash: &str, user_id: &str, ttl_secs: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let now = now();
         conn.execute(
             "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?1,?2,?3,?4)",
@@ -253,7 +263,7 @@ impl Db {
 
     /// Resolve a session token to its user; expired sessions are rejected.
     pub fn user_by_session(&self, token_hash: &str) -> Result<Option<User>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT u.id, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ?1 AND s.expires_at > ?2",
@@ -271,7 +281,7 @@ impl Db {
     }
 
     pub fn user_by_token(&self, token_hash: &str) -> Result<Option<User>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT id, username, role FROM users WHERE token_hash = ?1",
             params![token_hash],
@@ -288,7 +298,7 @@ impl Db {
     }
 
     pub fn user_by_name(&self, username: &str) -> Result<Option<User>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT id, username, role FROM users WHERE username = ?1",
             params![username],
@@ -305,7 +315,7 @@ impl Db {
     }
 
     pub fn list_users(&self) -> Result<Vec<User>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT id, username, role FROM users ORDER BY username")?;
         let rows = stmt
             .query_map([], |r| {
@@ -320,14 +330,26 @@ impl Db {
     }
 
     pub fn user_count(&self) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         Ok(conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
+    }
+
+    pub fn delete_user(&self, username: &str) -> Result<()> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE username=?1)",
+            [username],
+        )?;
+        tx.execute("DELETE FROM users WHERE username=?1", [username])?;
+        tx.commit()?;
+        Ok(())
     }
 
     // ---- vaults ----
 
     pub fn create_vault(&self, id: &str, name: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.execute(
             "INSERT INTO vaults (id, name, created_at) VALUES (?1,?2,?3)",
             params![id, name, now()],
@@ -336,7 +358,7 @@ impl Db {
     }
 
     pub fn get_vault(&self, id: &str) -> Result<Option<Vault>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT id, name FROM vaults WHERE id = ?1 OR name = ?1",
             params![id],
@@ -352,7 +374,7 @@ impl Db {
     }
 
     pub fn list_vaults(&self) -> Result<Vec<Vault>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT id, name FROM vaults ORDER BY name")?;
         let rows = stmt
             .query_map([], |r| {
@@ -368,7 +390,7 @@ impl Db {
     // ---- files / versions ----
 
     pub fn get_file(&self, vault_id: &str, rel_path: &str) -> Result<Option<FileRow>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT rel_path, latest_version, latest_manifest, is_deleted, updated_at FROM files WHERE vault_id=?1 AND rel_path=?2",
             params![vault_id, rel_path],
@@ -385,7 +407,7 @@ impl Db {
     }
 
     pub fn list_files(&self, vault_id: &str, include_deleted: bool) -> Result<Vec<FileRow>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let sql = if include_deleted {
             "SELECT rel_path, latest_version, latest_manifest, is_deleted, updated_at FROM files WHERE vault_id=?1"
         } else {
@@ -420,7 +442,7 @@ impl Db {
         comment: &str,
         event_payload: &str,
     ) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
 
         let (version, parent_manifest): (i64, Option<String>) = tx
@@ -470,7 +492,7 @@ impl Db {
     }
 
     pub fn mark_deleted(&self, vault_id: &str, rel_path: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO files (vault_id, rel_path, latest_version, latest_manifest, is_deleted, updated_at)
@@ -487,7 +509,7 @@ impl Db {
     }
 
     pub fn file_versions(&self, vault_id: &str, rel_path: &str) -> Result<Vec<VersionRow>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT version, manifest_hash, file_size, file_hash, author_user_id, device_id, comment, created_at
              FROM file_versions WHERE vault_id=?1 AND rel_path=?2 ORDER BY version DESC",
@@ -515,7 +537,7 @@ impl Db {
         rel_path: &str,
         version: i64,
     ) -> Result<Option<VersionRow>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT version, manifest_hash, file_size, file_hash, author_user_id, device_id, comment, created_at
              FROM file_versions WHERE vault_id=?1 AND rel_path=?2 AND version=?3",
@@ -548,7 +570,7 @@ impl Db {
         device_id: &str,
         ttl_secs: i64,
     ) -> Result<AcquireOutcome> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         let now = now();
 
@@ -636,7 +658,7 @@ impl Db {
         paths: &[String],
         user_id: &str,
     ) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         let mut released = Vec::new();
         for p in paths {
@@ -658,7 +680,7 @@ impl Db {
 
     /// Force-release a lock regardless of owner (admin). Returns true if a lock existed.
     pub fn force_release(&self, vault_id: &str, rel_path: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         let n = tx.execute(
             "DELETE FROM locks WHERE vault_id=?1 AND rel_path=?2",
@@ -683,7 +705,7 @@ impl Db {
         device_id: &str,
         ttl_secs: i64,
     ) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let now = now();
         let new_exp = now + ttl_secs;
         let mut n = 0;
@@ -697,7 +719,7 @@ impl Db {
     }
 
     pub fn get_locks(&self, vault_id: &str, paths: Option<&[String]>) -> Result<Vec<LockRow>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let now = now();
         if let Some(ps) = paths {
             if !ps.is_empty() {
@@ -729,7 +751,7 @@ impl Db {
 
     /// Remove all expired locks and sessions; returns count removed.
     pub fn sweep_expired(&self) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let n = conn.execute("DELETE FROM locks WHERE expires_at <= ?1", params![now()])?;
         conn.execute(
             "DELETE FROM sessions WHERE expires_at <= ?1",
@@ -741,7 +763,7 @@ impl Db {
     // ---- chunks ----
 
     pub fn chunk_exists(&self, hash: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         Ok(conn
             .query_row(
                 "SELECT 1 FROM chunks WHERE chunk_hash=?1",
@@ -756,7 +778,7 @@ impl Db {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut out = Vec::new();
         // chunked IN queries to stay under SQLITE_MAX_VARIABLE_NUMBER
         for chunk in hashes.chunks(500) {
@@ -783,7 +805,7 @@ impl Db {
         codec: &str,
         storage_key: &str,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.execute(
             "INSERT OR IGNORE INTO chunks (chunk_hash, raw_size, stored_size, codec, storage_key, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
             params![hash, raw_size, stored_size, codec, storage_key, now()],
@@ -792,7 +814,7 @@ impl Db {
     }
 
     pub fn get_chunk(&self, hash: &str) -> Result<Option<ChunkRow>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT chunk_hash, raw_size, stored_size, codec, storage_key FROM chunks WHERE chunk_hash=?1",
             params![hash],
@@ -816,7 +838,7 @@ impl Db {
         since_seq: i64,
         limit: i64,
     ) -> Result<Vec<ChangeRow>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT seq, vault_id, rel_path, event_type, payload_json, created_at
              FROM change_log WHERE vault_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
@@ -837,14 +859,13 @@ impl Db {
     }
 
     pub fn latest_seq(&self, vault_id: &str) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row(
-                "SELECT COALESCE(MAX(seq),0) FROM change_log WHERE vault_id=?1",
-                params![vault_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0))
+        let conn = self.conn();
+        let seq = conn.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM change_log WHERE vault_id=?1",
+            params![vault_id],
+            |r| r.get(0),
+        )?;
+        Ok(seq)
     }
 }
 

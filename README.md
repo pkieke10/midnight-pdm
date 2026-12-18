@@ -22,7 +22,7 @@ Explorer/Dolphin/pdm-ui ──IPC──> pdm-daemon ──HTTPS──> pdm-serve
 | `pdm-server` | `axum` REST API: auth, lock leases, chunk/manifest endpoints, change log + SSE, SQLite, blob store, backup job |
 | `pdm-daemon` | Local service: fs watcher + debounce, sync engine, lock enforcer (read-only attrs), offline queue, IPC server |
 | `pdm-cli` | `pdm` command line: setup/status/files/lock/unlock/sync/history/restore |
-| `pdm-ui` | `egui` desktop app: setup wizard, file statuses, lock/unlock, history & restore |
+| `pdm-ui` | `Slint` desktop app: setup wizard, file statuses, lock/unlock, history & restore |
 | `pdm-shell-win` | Windows Explorer COM extension (`IExplorerCommand` + overlay) — *scaffold, needs Windows toolchain* |
 | `dolphin-plugin/` | KDE Dolphin `KAbstractFileItemActionPlugin` (KF6) — **builds on this machine** |
 

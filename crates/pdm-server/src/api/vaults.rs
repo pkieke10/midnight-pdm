@@ -31,10 +31,20 @@ pub async fn create_vault(
     if !is_admin(&auth.0) {
         return Err((StatusCode::FORBIDDEN, "admin only".into()));
     }
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "vault name must be 1-128 characters".into(),
+        ));
+    }
     let id = uuid::Uuid::new_v4().to_string();
     state
         .db
-        .create_vault(&id, &req.name)
+        .create_vault(&id, name)
         .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
-    Ok(Json(VaultDto { id, name: req.name }))
+    Ok(Json(VaultDto {
+        id,
+        name: name.to_string(),
+    }))
 }

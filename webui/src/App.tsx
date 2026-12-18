@@ -3,7 +3,6 @@ import { AuthProvider, useAuth } from './lib/auth'
 import { Toaster } from './components/ui/sonner'
 import LoginPage from './pages/Login'
 import Layout from './pages/Layout'
-import { Skeleton } from './components/ui/skeleton'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -19,12 +18,18 @@ function Gate() {
   const { user, loading } = useAuth()
   if (loading) {
     return (
-      <div className="flex min-h-screen items-center justify-center">
-        <div className="w-64 space-y-3">
-          <Skeleton className="mx-auto h-16 w-16 rounded-lg" />
-          <Skeleton className="h-4 w-full" />
-          <Skeleton className="h-4 w-2/3" />
+      <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-background">
+        <img
+          src="/ui/logo.png"
+          alt=""
+          className="h-14 w-14 rounded-xl border border-input/60 opacity-90 shadow-panel"
+        />
+        <div className="h-1 w-28 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+          <div className="h-full w-1/2 animate-pulse rounded-full bg-brand/70" />
         </div>
+        <span className="text-xs text-muted-foreground" role="status">
+          Loading console…
+        </span>
       </div>
     )
   }

@@ -1,20 +1,23 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api, fetchBlob, fetchText, type FileEntry, type VersionEntry } from '../lib/api'
-import { useVaults, useChangeStream } from '../lib/hooks'
-import { Button } from '../components/ui/button'
+import { useVaultSelection, useChangeStream } from '../lib/hooks'
+import { useAuth } from '../lib/auth'
+import { fmtSize, fmtTime, shortId, splitPath } from '../lib/format'
+import { Button, buttonVariants } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { Badge } from '../components/ui/badge'
 import { Card, CardContent } from '../components/ui/card'
 import { Skeleton } from '../components/ui/skeleton'
 import { Select } from '../components/ui/select'
-import { Label } from '../components/ui/label'
 import { ScrollArea } from '../components/ui/scroll-area'
+import { Icon } from '../components/icons'
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from '../components/ui/dialog'
@@ -22,6 +25,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '../components/ui/dropdown-menu'
 import {
@@ -32,21 +36,11 @@ import {
   TableHeader,
   TableRow,
 } from '../components/ui/table'
+import { cn } from '../lib/utils'
 
 type SortKey = 'rel_path' | 'latest_version' | 'updated_at'
 
-function fmtTime(unix: number) {
-  if (!unix) return '—'
-  return new Date(unix * 1000).toLocaleString()
-}
-
-function fmtSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / 1024 / 1024).toFixed(1)} MiB`
-}
-
-async function downloadFile(vaultId: number, path: string, version?: number) {
+async function downloadFile(vaultId: string, path: string, version?: number) {
   try {
     const blob = await fetchBlob(api.downloadUrl(vaultId, path, version))
     const url = URL.createObjectURL(blob)
@@ -57,15 +51,31 @@ async function downloadFile(vaultId: number, path: string, version?: number) {
     a.click()
     a.remove()
     URL.revokeObjectURL(url)
-    toast.success('Download started')
+    toast.success(version ? `Downloading v${version}` : 'Download started')
   } catch (e) {
     toast.error(`Download failed: ${(e as Error).message}`)
   }
 }
 
+function copyPath(path: string) {
+  navigator.clipboard.writeText(path).then(
+    () => toast.success('Path copied'),
+    () => toast.error('Copy failed')
+  )
+}
+
 export default function FilesPage() {
-  const { data: vaults } = useVaults()
-  const [vaultId, setVaultId] = useState<number | null>(null)
+  const { user } = useAuth()
+  const isAdmin = user?.role === 'admin'
+  const {
+    vaults,
+    vaultId: effectiveVault,
+    selectVault,
+    isLoading: vaultsLoading,
+    error: vaultsError,
+  } = useVaultSelection()
+  useChangeStream(effectiveVault)
+
   const [includeDeleted, setIncludeDeleted] = useState(false)
   const [search, setSearch] = useState('')
   const [sortKey, setSortKey] = useState<SortKey>('rel_path')
@@ -76,31 +86,72 @@ export default function FilesPage() {
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [historyFile, setHistoryFile] = useState<FileEntry | null>(null)
 
-  const effectiveVault = vaultId ?? vaults?.[0]?.id ?? null
-  useChangeStream(effectiveVault)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const previewReq = useRef(0)
 
   const filesQuery = useQuery({
     queryKey: ['files', effectiveVault, includeDeleted],
-    queryFn: () => api.listFiles(effectiveVault as number, includeDeleted),
+    queryFn: () => api.listFiles(effectiveVault as string, includeDeleted),
     enabled: effectiveVault != null,
   })
 
   const versionsQuery = useQuery({
     queryKey: ['versions', effectiveVault, historyFile?.rel_path],
-    queryFn: () => api.listVersions(effectiveVault as number, historyFile!.rel_path),
+    queryFn: () => api.listVersions(effectiveVault as string, historyFile!.rel_path),
     enabled: effectiveVault != null && historyFile != null,
   })
 
+  // Close any open dialog when switching vaults.
+  useEffect(() => {
+    previewReq.current++
+    setPreviewFile(null)
+    setPreviewText(null)
+    setPreviewError(null)
+    setHistoryFile(null)
+  }, [effectiveVault])
+
+  // Press "/" outside a field to jump to path search.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return
+      const t = e.target as HTMLElement | null
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) {
+        return
+      }
+      e.preventDefault()
+      searchRef.current?.focus()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [])
+
+  const closePreview = () => {
+    previewReq.current++
+    setPreviewFile(null)
+    setPreviewText(null)
+    setPreviewError(null)
+  }
+
   const openPreview = async (f: FileEntry) => {
+    if (effectiveVault == null) return
+    const req = ++previewReq.current
     setPreviewFile(f)
     setPreviewText(null)
     setPreviewError(null)
     try {
-      const res = await fetchText(api.previewUrl(effectiveVault as number, f.rel_path))
-      if (res.ok) setPreviewText(res.text)
-      else if (res.status === 415) setPreviewError('Binary or too-large file — preview not available (max 1 MiB text).')
-      else setPreviewError(`Preview failed: HTTP ${res.status}`)
+      const res = await fetchText(api.previewUrl(effectiveVault, f.rel_path))
+      if (req !== previewReq.current) return
+      if (res.ok) {
+        setPreviewText(res.text)
+      } else if (res.status === 413) {
+        setPreviewError('This file is larger than the 1 MiB preview limit. Download it to view the contents.')
+      } else if (res.status === 415) {
+        setPreviewError('This looks like a binary file. Download it to view it in its native application.')
+      } else {
+        setPreviewError(res.text || `Preview failed (HTTP ${res.status}).`)
+      }
     } catch (e) {
+      if (req !== previewReq.current) return
       setPreviewError(`Preview failed: ${(e as Error).message}`)
     }
   }
@@ -109,14 +160,15 @@ export default function FilesPage() {
     let list = filesQuery.data ?? []
     const q = search.trim().toLowerCase()
     if (q) list = list.filter((f) => f.rel_path.toLowerCase().includes(q))
-    const sorted = [...list].sort((a, b) => {
+    return [...list].sort((a, b) => {
       let cmp = 0
       if (sortKey === 'rel_path') cmp = a.rel_path.localeCompare(b.rel_path)
       else cmp = (a[sortKey] as number) - (b[sortKey] as number)
       return cmp * sortDir
     })
-    return sorted
   }, [filesQuery.data, search, sortKey, sortDir])
+
+  const totalFiles = (filesQuery.data ?? []).length
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) setSortDir((d) => (d === 1 ? -1 : 1))
@@ -126,190 +178,455 @@ export default function FilesPage() {
     }
   }
 
-  const sortIndicator = (key: SortKey) => (sortKey === key ? (sortDir === 1 ? ' ▲' : ' ▼') : '')
+  const sortIcon = (key: SortKey) =>
+    sortKey === key ? (
+      <Icon name={sortDir === 1 ? 'arrow-up' : 'arrow-down'} className="h-3.5 w-3.5 text-brand" />
+    ) : null
+
+  const sortAria = (key: SortKey): 'ascending' | 'descending' | 'none' =>
+    sortKey === key ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'
+
+  if (vaultsLoading) {
+    return (
+      <Card>
+        <CardContent className="space-y-3 p-6">
+          {[...Array(6)].map((_, i) => (
+            <Skeleton key={i} className="h-9 w-full" />
+          ))}
+        </CardContent>
+      </Card>
+    )
+  }
+
+  if (vaultsError) {
+    return (
+      <Card>
+        <CardContent className="flex flex-col items-center gap-2 px-6 py-12 text-center">
+          <Icon name="alert" className="h-5 w-5 text-red-300" />
+          <div className="text-sm font-medium">Couldn't load vaults</div>
+          <p className="max-w-sm text-sm text-muted-foreground">{(vaultsError as Error).message}</p>
+        </CardContent>
+      </Card>
+    )
+  }
+
+  if (effectiveVault == null) {
+    return (
+      <Card>
+        <CardContent className="flex flex-col items-center px-6 py-14 text-center">
+          <div className="mb-4 grid h-11 w-11 place-items-center rounded-xl border border-border bg-surface text-muted-foreground">
+            <Icon name="vaults" className="h-5 w-5" />
+          </div>
+          <div className="text-sm font-medium">No vaults yet</div>
+          <p className="mt-1.5 max-w-sm text-sm leading-relaxed text-muted-foreground">
+            {isAdmin
+              ? 'Create a vault to start tracking files on this server.'
+              : 'Ask a server administrator to create a vault for your project.'}
+          </p>
+          {isAdmin && (
+            <a href="#/vaults" className={cn(buttonVariants({ size: 'sm' }), 'mt-5')}>
+              <Icon name="plus" />
+              Open vaults
+            </a>
+          )}
+        </CardContent>
+      </Card>
+    )
+  }
+
+  const previewVault = effectiveVault
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="w-64">
-          <Select
-            value={effectiveVault != null ? String(effectiveVault) : ''}
-            onValueChange={(v) => setVaultId(Number(v))}
-          >
-            {(vaults ?? []).map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.name} (#{v.id})
-              </option>
-            ))}
-          </Select>
+      <div className="flex flex-wrap items-center gap-2.5">
+        <Select
+          aria-label="Vault"
+          className="w-full sm:w-56"
+          value={String(effectiveVault)}
+          onValueChange={selectVault}
+        >
+          {vaults.map((v) => (
+            <option key={v.id} value={v.id}>
+              {v.name}
+            </option>
+          ))}
+        </Select>
+
+        <div className="relative min-w-[12rem] flex-1 sm:max-w-xs">
+          <Icon
+            name="search"
+            className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+          />
+          <Input
+            ref={searchRef}
+            type="search"
+            aria-label="Search file paths"
+            placeholder="Search paths"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setSearch('')
+                e.currentTarget.blur()
+              }
+            }}
+            className="pl-9 pr-9"
+          />
+          {search ? (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('')
+                searchRef.current?.focus()
+              }}
+              aria-label="Clear search"
+              className="absolute right-1.5 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70"
+            >
+              <Icon name="close" className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            <kbd className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 rounded border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground sm:block">
+              /
+            </kbd>
+          )}
         </div>
-        <label className="flex items-center gap-2 text-sm">
+
+        <label className="flex h-9 cursor-pointer select-none items-center gap-2 rounded-md border border-border bg-surface/60 px-3 text-sm text-muted-foreground transition-colors hover:border-input hover:text-foreground">
           <input
             type="checkbox"
             checked={includeDeleted}
             onChange={(e) => setIncludeDeleted(e.target.checked)}
-            className="h-4 w-4 accent-primary"
+            className="h-3.5 w-3.5 rounded border-input accent-brand"
           />
           Include deleted
         </label>
-        <div className="w-72">
-          <Input placeholder="Search paths…" value={search} onChange={(e) => setSearch(e.target.value)} />
+
+        <div className="ml-auto flex items-center gap-1.5 pl-1">
+          <span className="text-xs tabular-nums text-muted-foreground" aria-live="polite">
+            {search.trim() ? `${rows.length} of ${totalFiles}` : `${totalFiles}`}{' '}
+            {totalFiles === 1 && !search.trim() ? 'file' : 'files'}
+          </span>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => filesQuery.refetch()}
+            disabled={filesQuery.isFetching}
+            aria-label="Refresh files"
+            title="Refresh files"
+          >
+            <Icon name="refresh" className={filesQuery.isFetching ? 'animate-spin' : ''} />
+          </Button>
         </div>
-        <span className="ml-auto text-sm text-muted-foreground">{rows.length} file(s)</span>
       </div>
 
-      <Card>
+      <Card className="overflow-hidden">
         {filesQuery.isLoading ? (
           <CardContent className="space-y-3 p-6">
             {[...Array(6)].map((_, i) => (
-              <Skeleton key={i} className="h-8 w-full" />
+              <div key={i} className="flex items-center gap-4">
+                <Skeleton className="h-4 w-1/3" />
+                <Skeleton className="ml-auto h-4 w-12" />
+                <Skeleton className="h-4 w-28" />
+                <Skeleton className="h-5 w-16" />
+              </div>
             ))}
           </CardContent>
         ) : filesQuery.error ? (
-          <CardContent className="p-6 text-destructive">{(filesQuery.error as Error).message}</CardContent>
+          <CardContent className="flex flex-col items-center gap-3 px-6 py-12 text-center">
+            <Icon name="alert" className="h-5 w-5 text-red-300" />
+            <div>
+              <div className="text-sm font-medium">Couldn't load files</div>
+              <p className="mt-1 text-sm text-muted-foreground">{(filesQuery.error as Error).message}</p>
+            </div>
+            <Button variant="outline" size="sm" onClick={() => filesQuery.refetch()}>
+              Try again
+            </Button>
+          </CardContent>
         ) : (
-          <Table>
+          <Table className="min-w-[640px]">
             <TableHeader>
               <TableRow>
-                <TableHead className="cursor-pointer select-none" onClick={() => toggleSort('rel_path')}>
-                  Path{sortIndicator('rel_path')}
+                <TableHead aria-sort={sortAria('rel_path')}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('rel_path')}
+                    className="inline-flex items-center gap-1 rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70"
+                  >
+                    Path {sortIcon('rel_path')}
+                  </button>
                 </TableHead>
-                <TableHead className="cursor-pointer select-none" onClick={() => toggleSort('latest_version')}>
-                  Version{sortIndicator('latest_version')}
+                <TableHead className="w-24" aria-sort={sortAria('latest_version')}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('latest_version')}
+                    className="inline-flex items-center gap-1 rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70"
+                  >
+                    Version {sortIcon('latest_version')}
+                  </button>
                 </TableHead>
-                <TableHead className="cursor-pointer select-none" onClick={() => toggleSort('updated_at')}>
-                  Updated{sortIndicator('updated_at')}
+                <TableHead className="w-44" aria-sort={sortAria('updated_at')}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('updated_at')}
+                    className="inline-flex items-center gap-1 rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70"
+                  >
+                    Updated {sortIcon('updated_at')}
+                  </button>
                 </TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead className="w-10" />
+                <TableHead className="w-32">Status</TableHead>
+                <TableHead className="w-24 text-right">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {rows.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={5} className="text-center text-muted-foreground">
-                    No files found.
+                <TableRow className="hover:bg-transparent">
+                  <TableCell colSpan={5} className="px-6 py-14 text-center">
+                    <div className="mx-auto mb-3 grid h-10 w-10 place-items-center rounded-lg border border-border bg-surface text-muted-foreground">
+                      <Icon name={search.trim() ? 'search' : 'files'} className="h-[18px] w-[18px]" />
+                    </div>
+                    <div className="text-sm font-medium">
+                      {search.trim() ? `No paths match "${search.trim()}"` : 'No tracked files yet'}
+                    </div>
+                    <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">
+                      {search.trim()
+                        ? 'Try a shorter search or clear the filter.'
+                        : 'Files show up here after a client commits or syncs them to this vault.'}
+                    </p>
+                    {search.trim() && (
+                      <Button variant="outline" size="sm" className="mt-4" onClick={() => setSearch('')}>
+                        Clear search
+                      </Button>
+                    )}
                   </TableCell>
                 </TableRow>
               )}
-              {rows.map((f) => (
-                <TableRow key={f.rel_path}>
-                  <TableCell className="font-mono text-xs">{f.rel_path}</TableCell>
-                  <TableCell>v{f.latest_version}</TableCell>
-                  <TableCell className="text-muted-foreground">{fmtTime(f.updated_at)}</TableCell>
-                  <TableCell>
-                    {f.is_deleted ? (
-                      <Badge variant="destructive">deleted</Badge>
-                    ) : (
-                      <Badge variant="success">active</Badge>
-                    )}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="sm">
-                          ⋯
+              {rows.map((f) => {
+                const { dir, name } = splitPath(f.rel_path)
+                return (
+                  <TableRow key={f.rel_path}>
+                    <TableCell className="max-w-0">
+                      <div className="min-w-0">
+                        <div className="truncate text-[13px] font-medium text-foreground" title={f.rel_path}>
+                          {name}
+                        </div>
+                        {dir && (
+                          <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={f.rel_path}>
+                            {dir}
+                          </div>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">v{f.latest_version}</TableCell>
+                    <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                      {fmtTime(f.updated_at)}
+                    </TableCell>
+                    <TableCell>
+                      {f.is_deleted ? (
+                        <Badge variant="destructive">
+                          <span className="h-1.5 w-1.5 rounded-full bg-red-400" />
+                          deleted
+                        </Badge>
+                      ) : (
+                        <Badge variant="success">
+                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                          active
+                        </Badge>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center justify-end gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onClick={() => downloadFile(previewVault, f.rel_path)}
+                          aria-label={`Download latest version of ${f.rel_path}`}
+                          title="Download latest"
+                        >
+                          <Icon name="download" className="h-4 w-4" />
                         </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent>
-                        <DropdownMenuItem onClick={() => downloadFile(effectiveVault as number, f.rel_path)}>
-                          Download (latest)
-                        </DropdownMenuItem>
-                        <DropdownMenuItem onClick={() => openPreview(f)}>Preview</DropdownMenuItem>
-                        <DropdownMenuItem onClick={() => setHistoryFile(f)}>History</DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </TableCell>
-                </TableRow>
-              ))}
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={`Actions for ${f.rel_path}`}
+                            >
+                              <Icon name="more" className="h-4 w-4" />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent>
+                            <DropdownMenuItem onClick={() => openPreview(f)}>
+                              <Icon name="preview" className="text-muted-foreground" />
+                              Preview
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => setHistoryFile(f)}>
+                              <Icon name="history" className="text-muted-foreground" />
+                              Version history
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => downloadFile(previewVault, f.rel_path)}>
+                              <Icon name="download" className="text-muted-foreground" />
+                              Download latest
+                            </DropdownMenuItem>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem onClick={() => copyPath(f.rel_path)}>
+                              <Icon name="copy" className="text-muted-foreground" />
+                              Copy path
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                )
+              })}
             </TableBody>
           </Table>
         )}
       </Card>
 
       {/* Preview dialog */}
-      <Dialog open={previewFile !== null} onOpenChange={(o) => !o && setPreviewFile(null)}>
+      <Dialog open={previewFile !== null} onOpenChange={(o) => !o && closePreview()}>
         <DialogContent className="max-w-3xl">
           <DialogHeader>
-            <DialogTitle className="font-mono text-sm">{previewFile?.rel_path}</DialogTitle>
-            <DialogDescription>Text preview (latest version)</DialogDescription>
+            <DialogTitle>File preview</DialogTitle>
+            <DialogDescription className="break-all font-mono text-xs">
+              {previewFile?.rel_path}
+              {previewFile ? ` · latest version (v${previewFile.latest_version})` : ''}
+            </DialogDescription>
           </DialogHeader>
-          <ScrollArea className="max-h-[60vh] px-6 pb-4">
+          <ScrollArea className="scrollbar-subtle max-h-[60vh] px-6">
             {previewText !== null ? (
-              <pre className="whitespace-pre-wrap break-all rounded-md bg-muted/50 p-3 text-xs">{previewText}</pre>
+              previewText.length === 0 ? (
+                <p className="rounded-lg border border-border/70 bg-surface/70 p-4 text-sm text-muted-foreground">
+                  This file is empty.
+                </p>
+              ) : (
+                <pre className="whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-surface/80 p-4 font-mono text-xs leading-relaxed text-foreground/90">
+                  {previewText}
+                </pre>
+              )
             ) : previewError ? (
-              <p className="text-sm text-muted-foreground">{previewError}</p>
+              <div className="flex items-start gap-2.5 rounded-lg border border-amber-400/20 bg-amber-400/[0.06] p-4 text-sm leading-relaxed text-amber-100/90">
+                <Icon name="alert" className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                <span>{previewError}</span>
+              </div>
             ) : (
-              <div className="space-y-2">
-                <Skeleton className="h-4 w-full" />
-                <Skeleton className="h-4 w-5/6" />
-                <Skeleton className="h-4 w-4/6" />
+              <div className="space-y-2.5 rounded-lg border border-border/70 bg-surface/60 p-4">
+                <Skeleton className="h-3.5 w-full" />
+                <Skeleton className="h-3.5 w-11/12" />
+                <Skeleton className="h-3.5 w-4/5" />
+                <Skeleton className="h-3.5 w-2/3" />
               </div>
             )}
           </ScrollArea>
+          <DialogFooter className="pt-4">
+            <Button variant="outline" onClick={closePreview}>
+              Close
+            </Button>
+            {previewFile && (
+              <Button onClick={() => downloadFile(previewVault, previewFile.rel_path)}>
+                <Icon name="download" />
+                Download latest
+              </Button>
+            )}
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
       {/* History dialog */}
       <Dialog open={historyFile !== null} onOpenChange={(o) => !o && setHistoryFile(null)}>
-        <DialogContent className="max-w-3xl">
+        <DialogContent className="max-w-4xl">
           <DialogHeader>
-            <DialogTitle className="font-mono text-sm">Version history — {historyFile?.rel_path}</DialogTitle>
+            <DialogTitle>Version history</DialogTitle>
+            <DialogDescription className="break-all font-mono text-xs">
+              {historyFile?.rel_path}
+            </DialogDescription>
           </DialogHeader>
-          <ScrollArea className="max-h-[60vh] px-6 pb-4">
+          <ScrollArea className="scrollbar-subtle max-h-[58vh] px-6">
             {versionsQuery.isLoading ? (
-              <div className="space-y-2">
-                <Skeleton className="h-8 w-full" />
-                <Skeleton className="h-8 w-full" />
+              <div className="space-y-2.5 py-1">
+                {[...Array(3)].map((_, i) => (
+                  <Skeleton key={i} className="h-9 w-full" />
+                ))}
               </div>
             ) : versionsQuery.error ? (
-              <p className="text-sm text-destructive">{(versionsQuery.error as Error).message}</p>
+              <div className="flex flex-col items-center gap-2.5 rounded-lg border border-border/70 bg-surface/60 px-4 py-8 text-center">
+                <Icon name="alert" className="h-5 w-5 text-red-300" />
+                <div className="text-sm">{(versionsQuery.error as Error).message}</div>
+                <Button variant="outline" size="sm" onClick={() => versionsQuery.refetch()}>
+                  Try again
+                </Button>
+              </div>
             ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Ver</TableHead>
-                    <TableHead>Size</TableHead>
-                    <TableHead>Author</TableHead>
-                    <TableHead>Device</TableHead>
-                    <TableHead>Created</TableHead>
-                    <TableHead>Comment</TableHead>
-                    <TableHead className="w-24" />
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {(versionsQuery.data ?? []).map((v: VersionEntry) => (
-                    <TableRow key={v.version}>
-                      <TableCell>v{v.version}</TableCell>
-                      <TableCell>{fmtSize(v.file_size)}</TableCell>
-                      <TableCell>#{v.author_user_id}</TableCell>
-                      <TableCell className="font-mono text-xs">{v.device_id}</TableCell>
-                      <TableCell className="text-muted-foreground">{fmtTime(v.created_at)}</TableCell>
-                      <TableCell className="max-w-[10rem] truncate text-muted-foreground" title={v.comment}>
-                        {v.comment || '—'}
-                      </TableCell>
-                      <TableCell>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => downloadFile(effectiveVault as number, historyFile!.rel_path, v.version)}
-                        >
-                          Download
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                  {(versionsQuery.data ?? []).length === 0 && (
+              <div className="overflow-hidden rounded-lg border border-border/70">
+                <Table className="min-w-[700px]">
+                  <TableHeader>
                     <TableRow>
-                      <TableCell colSpan={7} className="text-center text-muted-foreground">
-                        No versions.
-                      </TableCell>
+                      <TableHead className="w-20">Version</TableHead>
+                      <TableHead className="w-24">Size</TableHead>
+                      <TableHead className="w-20">Author</TableHead>
+                      <TableHead>Device</TableHead>
+                      <TableHead className="w-40">Created</TableHead>
+                      <TableHead>Comment</TableHead>
+                      <TableHead className="w-28 text-right">
+                        <span className="sr-only">Download</span>
+                      </TableHead>
                     </TableRow>
-                  )}
-                </TableBody>
-              </Table>
+                  </TableHeader>
+                  <TableBody>
+                    {(versionsQuery.data ?? []).map((v: VersionEntry) => (
+                      <TableRow key={v.version}>
+                        <TableCell className="font-mono text-xs font-medium">v{v.version}</TableCell>
+                        <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                          {fmtSize(v.file_size)}
+                        </TableCell>
+                        <TableCell
+                          className="font-mono text-[11px] text-muted-foreground"
+                          title={v.author_user_id}
+                        >
+                          {shortId(v.author_user_id)}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap font-mono text-[11px] text-muted-foreground">
+                          {v.device_id || '—'}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                          {fmtTime(v.created_at)}
+                        </TableCell>
+                        <TableCell className="max-w-[11rem] truncate text-xs text-muted-foreground" title={v.comment}>
+                          {v.comment || '—'}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => downloadFile(previewVault, historyFile!.rel_path, v.version)}
+                            aria-label={`Download v${v.version}`}
+                          >
+                            <Icon name="download" className="h-3.5 w-3.5" />
+                            Download
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                    {(versionsQuery.data ?? []).length === 0 && (
+                      <TableRow className="hover:bg-transparent">
+                        <TableCell colSpan={7} className="py-8 text-center text-sm text-muted-foreground">
+                          No versions recorded.
+                        </TableCell>
+                      </TableRow>
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
             )}
           </ScrollArea>
+          <DialogFooter className="pt-4">
+            <Button variant="outline" onClick={() => setHistoryFile(null)}>
+              Close
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

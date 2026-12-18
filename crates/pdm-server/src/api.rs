@@ -3,7 +3,7 @@
 
 use axum::{
     http::{header, StatusCode},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Router,
 };
 use std::collections::HashMap;
@@ -28,14 +28,44 @@ pub struct AppState {
     pub login_guard: Arc<std::sync::Mutex<HashMap<String, (u32, i64)>>>,
 }
 
+/// Hash a bearer token with BLAKE3; only this hash is stored server-side.
 pub fn token_hash(token: &str) -> String {
     blake3::hash(token.as_bytes()).to_hex().to_string()
 }
 
+/// Generate a high-entropy bearer token (two UUIDv4s).
+pub fn new_token() -> String {
+    format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
+}
+
 // ---------- auth ----------
 
+/// Authenticated caller resolved from a bearer token or session token.
 #[derive(Clone)]
 pub struct AuthUser(pub User);
+
+/// Extract the bearer token from `Authorization: Bearer …` or `?token=`
+/// (EventSource cannot set headers).
+fn bearer_token(parts: &axum::http::request::Parts) -> Result<String, (StatusCode, String)> {
+    match parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(h) => h
+            .strip_prefix("Bearer ")
+            .map(str::to_string)
+            .ok_or((StatusCode::UNAUTHORIZED, "expected Bearer token".into())),
+        None => parts
+            .uri
+            .query()
+            .unwrap_or("")
+            .split('&')
+            .find_map(|p| p.strip_prefix("token="))
+            .map(str::to_string)
+            .ok_or((StatusCode::UNAUTHORIZED, "missing bearer token".into())),
+    }
+}
 
 impl axum::extract::FromRequestParts<AppState> for AuthUser {
     type Rejection = (StatusCode, String);
@@ -44,24 +74,7 @@ impl axum::extract::FromRequestParts<AppState> for AuthUser {
         parts: &mut axum::http::request::Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        // Bearer header, or ?token= query param (EventSource can't set headers).
-        let token = match parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        {
-            Some(h) => h
-                .strip_prefix("Bearer ")
-                .ok_or((StatusCode::UNAUTHORIZED, "expected Bearer token".into()))?
-                .to_string(),
-            None => {
-                let q = parts.uri.query().unwrap_or("");
-                q.split('&')
-                    .find_map(|p| p.strip_prefix("token="))
-                    .map(|s| s.to_string())
-                    .ok_or((StatusCode::UNAUTHORIZED, "missing bearer token".into()))?
-            }
-        };
+        let token = bearer_token(parts)?;
         let hash = token_hash(&token);
         // API tokens first, then web-UI session tokens.
         let user = match state
@@ -82,6 +95,15 @@ impl axum::extract::FromRequestParts<AppState> for AuthUser {
 
 fn is_admin(u: &User) -> bool {
     u.role == "admin"
+}
+
+/// Reject read-only users from mutating endpoints.
+fn require_writer(user: &User) -> Result<(), (StatusCode, String)> {
+    if user.role == "readonly" {
+        Err((StatusCode::FORBIDDEN, "readonly user".into()))
+    } else {
+        Ok(())
+    }
 }
 
 fn err(e: anyhow::Error) -> (StatusCode, String) {
@@ -108,8 +130,65 @@ fn notify(state: &AppState, vault_id: &str) {
 
 // ---------- request/response DTOs ----------
 
+/// Simple liveness probe.
 pub async fn ping() -> &'static str {
     "midnight-pdm ok"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts(uri: &str, auth: Option<&str>) -> axum::http::request::Parts {
+        let mut b = axum::http::Request::builder().uri(uri);
+        if let Some(a) = auth {
+            b = b.header(header::AUTHORIZATION, a);
+        }
+        b.body(()).unwrap().into_parts().0
+    }
+
+    #[test]
+    fn bearer_token_sources() {
+        assert_eq!(
+            bearer_token(&parts("/x", Some("Bearer abc"))).unwrap(),
+            "abc"
+        );
+        assert_eq!(
+            bearer_token(&parts("/x?vault_id=v&token=qry", None)).unwrap(),
+            "qry"
+        );
+        assert!(bearer_token(&parts("/x", Some("Basic abc"))).is_err());
+        assert!(bearer_token(&parts("/x", None)).is_err());
+        // Header takes precedence over query.
+        assert_eq!(
+            bearer_token(&parts("/x?token=qry", Some("Bearer hdr"))).unwrap(),
+            "hdr"
+        );
+    }
+
+    #[test]
+    fn writer_role_gate() {
+        let ro = User {
+            id: "1".into(),
+            username: "ro".into(),
+            role: "readonly".into(),
+        };
+        let member = User {
+            id: "2".into(),
+            username: "m".into(),
+            role: "member".into(),
+        };
+        assert_eq!(require_writer(&ro).unwrap_err().0, StatusCode::FORBIDDEN);
+        assert!(require_writer(&member).is_ok());
+    }
+
+    #[test]
+    fn tokens_are_unique_and_hashable() {
+        let a = new_token();
+        let b = new_token();
+        assert_ne!(a, b);
+        assert_eq!(token_hash(&a).len(), 64);
+    }
 }
 
 // ---------- submodules ----------
@@ -143,6 +222,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/users",
             get(users::list_users).post(users::create_user),
+        )
+        .route("/api/v1/admin/users", delete(users::delete_user))
+        .route(
+            "/api/v1/admin/users/password",
+            post(users::reset_user_password),
         )
         .route("/api/v1/chunks/missing", post(chunks::missing_chunks))
         .route(

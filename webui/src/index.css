@@ -6,8 +6,49 @@
   * {
     @apply border-border;
   }
+  html {
+    color-scheme: dark;
+  }
   body {
-    @apply bg-background text-foreground antialiased;
-    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    @apply min-h-screen bg-background text-foreground antialiased;
+    font-family: "Avenir Next", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system,
+      BlinkMacSystemFont, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "ss01";
+  }
+  code,
+  pre,
+  .font-mono {
+    font-family: "SFMono-Regular", "Cascadia Code", "Cascadia Mono", ui-monospace, Menlo,
+      Consolas, monospace;
+  }
+  ::selection {
+    background: hsl(208 55% 70% / 0.28);
+    color: hsl(212 40% 97%);
+  }
+  :focus-visible {
+    outline: none;
+  }
+  input[type="search"]::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+  }
+  select.select-chevron {
+    background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238ea0b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.65rem center;
+    background-size: 12px 12px;
+  }
+  select option {
+    background-color: hsl(216 28% 10%);
+    color: hsl(212 28% 91%);
+  }
+}
+
+@layer utilities {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+  .scrollbar-subtle {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(216 24% 25%) transparent;
   }
 }

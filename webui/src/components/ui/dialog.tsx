@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { createPortal } from 'react-dom'
 import { cn } from '../../lib/utils'
+import { Icon } from '../icons'
 
 interface DialogContextValue {
   open: boolean
@@ -15,7 +16,12 @@ export function Dialog({ open, onOpenChange, children }: DialogContextValue & { 
       if (e.key === 'Escape') onOpenChange(false)
     }
     document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.body.style.overflow = previousOverflow
+    }
   }, [open, onOpenChange])
   return <DialogContext.Provider value={{ open, onOpenChange }}>{children}</DialogContext.Provider>
 }
@@ -36,7 +42,7 @@ export function DialogContent({ className, children }: { className?: string; chi
   if (!ctx || !ctx.open) return null
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#030711]/80 p-4 backdrop-blur-sm"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) ctx.onOpenChange(false)
       }}
@@ -45,10 +51,18 @@ export function DialogContent({ className, children }: { className?: string; chi
         role="dialog"
         aria-modal="true"
         className={cn(
-          'w-full max-w-lg rounded-lg border bg-popover text-popover-foreground shadow-lg max-h-[85vh] overflow-y-auto',
+          'relative max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-xl border border-input bg-popover text-popover-foreground shadow-overlay scrollbar-subtle',
           className
         )}
       >
+        <button
+          type="button"
+          aria-label="Close dialog"
+          onClick={() => ctx.onOpenChange(false)}
+          className="absolute right-3.5 top-3.5 z-10 grid h-8 w-8 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70"
+        >
+          <Icon name="close" className="h-4 w-4" />
+        </button>
         {children}
       </div>
     </div>,
@@ -57,17 +71,21 @@ export function DialogContent({ className, children }: { className?: string; chi
 }
 
 export function DialogHeader({ className, children }: { className?: string; children: React.ReactNode }) {
-  return <div className={cn('flex flex-col space-y-1.5 p-6 pb-3', className)}>{children}</div>
+  return <div className={cn('flex flex-col space-y-1.5 p-6 pb-4 pr-14', className)}>{children}</div>
 }
 
 export function DialogFooter({ className, children }: { className?: string; children: React.ReactNode }) {
-  return <div className={cn('flex justify-end gap-2 p-6 pt-0', className)}>{children}</div>
+  return <div className={cn('flex flex-wrap justify-end gap-2 p-6 pt-2', className)}>{children}</div>
 }
 
 export function DialogTitle({ className, children }: { className?: string; children: React.ReactNode }) {
-  return <div className={cn('text-lg font-semibold leading-none', className)}>{children}</div>
+  return (
+    <div className={cn('text-base font-semibold leading-none tracking-tight', className)}>
+      {children}
+    </div>
+  )
 }
 
 export function DialogDescription({ className, children }: { className?: string; children: React.ReactNode }) {
-  return <div className={cn('text-sm text-muted-foreground', className)}>{children}</div>
+  return <div className={cn('text-sm leading-relaxed text-muted-foreground', className)}>{children}</div>
 }

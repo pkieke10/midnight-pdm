@@ -30,6 +30,10 @@ impl Chunk {
     pub fn len(&self) -> usize {
         self.data.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
 }
 
 fn to_io(err: fastcdc::v2020::Error) -> io::Error {

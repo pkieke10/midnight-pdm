@@ -2,15 +2,23 @@
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxPath, Query, State};
-
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
+use pdm_core::hash::is_blake3_hex;
+
 use std::collections::HashMap;
+use std::io::Read;
 
 use super::dto::{MissingChunksReq, MissingChunksResp};
 use super::{err, not_found, AppState, AuthUser};
 
+/// Maximum wire/stored size of one chunk body.
+const MAX_CHUNK_BODY: usize = 64 * 1024 * 1024;
+/// Maximum decompressed raw size of one chunk (guards against zstd bombs).
+const MAX_CHUNK_RAW: u64 = 64 * 1024 * 1024;
+
+/// Return the subset of requested chunk hashes not yet stored.
 pub async fn missing_chunks(
     State(state): State<AppState>,
     _auth: AuthUser,
@@ -18,6 +26,34 @@ pub async fn missing_chunks(
 ) -> Result<Json<MissingChunksResp>, (StatusCode, String)> {
     let missing = state.db.missing_chunks(&req.hashes).map_err(err)?;
     Ok(Json(MissingChunksResp { missing }))
+}
+
+/// Decode a chunk body (zstd or raw) with a hard cap on the decoded size.
+fn decode_body_limited(
+    body: &[u8],
+    codec: &str,
+    max_raw: u64,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    match codec {
+        "none" => Ok(body.to_vec()),
+        "zstd" => {
+            let decoder = zstd::stream::Decoder::new(body)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("zstd decode: {e}")))?;
+            let mut raw = Vec::new();
+            decoder
+                .take(max_raw.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("zstd decode: {e}")))?;
+            if raw.len() as u64 > max_raw {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "chunk decompressed size exceeds limit".into(),
+                ));
+            }
+            Ok(raw)
+        }
+        _ => Err((StatusCode::BAD_REQUEST, "codec must be zstd|none".into())),
+    }
 }
 
 /// Upload a chunk. `hash` path param = BLAKE3 of the *uncompressed* chunk.
@@ -29,20 +65,21 @@ pub async fn put_chunk(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    if !is_blake3_hex(&hash) {
+        return Err((StatusCode::BAD_REQUEST, "invalid chunk hash".into()));
+    }
     let codec = q.get("codec").map(String::as_str).unwrap_or("zstd");
-    if !["zstd", "none"].contains(&codec) {
+    if !matches!(codec, "zstd" | "none") {
         return Err((StatusCode::BAD_REQUEST, "codec must be zstd|none".into()));
     }
-    if body.is_empty() || body.len() > 64 * 1024 * 1024 {
-        return Err((StatusCode::PAYLOAD_TOO_LARGE, "bad chunk size".into()));
+    if body.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty chunk".into()));
+    }
+    if body.len() > MAX_CHUNK_BODY {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "chunk too large".into()));
     }
     // Verify content: decode if zstd, then check blake3 == hash.
-    let raw = if codec == "zstd" {
-        zstd::stream::decode_all(&body[..])
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("zstd decode: {e}")))?
-    } else {
-        body.to_vec()
-    };
+    let raw = decode_body_limited(&body, codec, MAX_CHUNK_RAW)?;
     let actual = blake3::hash(&raw).to_hex().to_string();
     if actual != hash {
         return Err((StatusCode::BAD_REQUEST, "chunk hash mismatch".into()));
@@ -55,11 +92,15 @@ pub async fn put_chunk(
     Ok(StatusCode::CREATED)
 }
 
+/// Fetch the stored (still encoded) bytes for a chunk plus its codec header.
 pub async fn get_chunk(
     State(state): State<AppState>,
     _auth: AuthUser,
     AxPath(hash): AxPath<String>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
+    if !is_blake3_hex(&hash) {
+        return Err(not_found("chunk not found"));
+    }
     let data = state
         .blobs
         .get(&hash)
@@ -69,9 +110,34 @@ pub async fn get_chunk(
         .get_chunk(&hash)
         .map_err(err)?
         .map(|c| c.codec)
-        .unwrap_or_else(|| "zstd".into());
+        .unwrap_or_else(|| "zstd".to_string());
     let mut resp = data.into_response();
-    resp.headers_mut()
-        .insert("x-pdm-codec", codec.parse().unwrap());
+    let codec_value =
+        HeaderValue::from_str(&codec).unwrap_or_else(|_| HeaderValue::from_static("zstd"));
+    resp.headers_mut().insert("x-pdm-codec", codec_value);
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_body_handles_raw_and_zstd() {
+        let raw = b"hello chunk payload";
+        let compressed = zstd::stream::encode_all(&raw[..], 3).unwrap();
+        assert_eq!(decode_body_limited(raw, "none", 1024).unwrap(), raw);
+        assert_eq!(decode_body_limited(&compressed, "zstd", 1024).unwrap(), raw);
+    }
+
+    #[test]
+    fn decode_body_rejects_bad_inputs() {
+        let (s, _) = decode_body_limited(b"x", "gzip", 1024).unwrap_err();
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = decode_body_limited(b"not zstd", "zstd", 1024).unwrap_err();
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let compressed = zstd::stream::encode_all(&b"0123456789"[..], 3).unwrap();
+        let (s, _) = decode_body_limited(&compressed, "zstd", 4).unwrap_err();
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }

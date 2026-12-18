@@ -130,7 +130,10 @@ pub async fn update_latest(
         return Err((StatusCode::NOT_FOUND, "update checks disabled".into()));
     }
     {
-        let cache = state.update_cache.lock().unwrap();
+        let cache = state
+            .update_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((ts, v)) = cache.as_ref() {
             if ts.elapsed() < std::time::Duration::from_secs(300) {
                 return Ok(Json(v.clone()));
@@ -165,6 +168,32 @@ pub async fn update_latest(
         "published_at": body.get("published_at").cloned().unwrap_or_default(),
         "assets": body.get("assets").cloned().unwrap_or_default(),
     });
-    *state.update_cache.lock().unwrap() = Some((std::time::Instant::now(), out.clone()));
+    *state
+        .update_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((std::time::Instant::now(), out.clone()));
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_types_match_extensions() {
+        assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
+        assert_eq!(
+            content_type("assets/app.js"),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(content_type("assets/app.css"), "text/css; charset=utf-8");
+        assert_eq!(content_type("logo.svg"), "image/svg+xml");
+        assert_eq!(content_type("logo.png"), "image/png");
+        assert_eq!(content_type("favicon.ico"), "image/x-icon");
+        assert_eq!(content_type("manifest.json"), "application/json");
+        assert_eq!(content_type("font.woff2"), "font/woff2");
+        assert_eq!(content_type("mystery.bin"), "application/octet-stream");
+        assert_eq!(content_type("noext"), "application/octet-stream");
+    }
 }

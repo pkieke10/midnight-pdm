@@ -18,13 +18,13 @@ export function setToken(token: string | null) {
 }
 
 export interface User {
-  id: number
+  id: string
   username: string
   role: string
 }
 
 export interface Vault {
-  id: number
+  id: string
   name: string
 }
 
@@ -41,7 +41,7 @@ export interface VersionEntry {
   manifest_hash: string
   file_size: number
   file_hash: string
-  author_user_id: number
+  author_user_id: string
   device_id: string
   comment: string
   created_at: number
@@ -64,13 +64,16 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers })
   if (!res.ok) {
-    let msg = `${res.status} ${res.statusText}`
-    try {
-      const data = await res.json()
-      if (data && typeof data === 'object' && 'error' in data) msg = String((data as { error: unknown }).error)
-      else if (data && typeof data === 'object' && 'message' in data) msg = String((data as { message: unknown }).message)
-    } catch {
-      /* ignore */
+    const text = (await res.text()).trim()
+    let msg = text || `${res.status} ${res.statusText}`
+    if (text.startsWith('{')) {
+      try {
+        const data = JSON.parse(text) as { error?: unknown; message?: unknown }
+        if (data.error != null) msg = String(data.error)
+        else if (data.message != null) msg = String(data.message)
+      } catch {
+        /* keep raw text */
+      }
     }
     throw new ApiError(res.status, msg)
   }
@@ -81,7 +84,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
 export const api = {
   login: (body: { username: string; password?: string; token?: string }) =>
-    request<{ user_id: number; username: string; role: string; token?: string }>('/auth/login', {
+    request<{ user_id: string; username: string; role: string; token?: string }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -104,24 +107,39 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  listFiles: (vaultId: number, includeDeleted: boolean) =>
-    request<FileEntry[]>(`/files?vault_id=${vaultId}&include_deleted=${includeDeleted}`),
-  listVersions: (vaultId: number, path: string) =>
-    request<VersionEntry[]>(`/versions?vault_id=${vaultId}&path=${encodeURIComponent(path)}`),
-  listLocks: (vaultId: number) => request<LockEntry[]>(`/locks?vault_id=${vaultId}`),
-  forceUnlock: (vaultId: number, path: string, reason: string) =>
+  deleteUser: (userId: string) =>
+    request<{ ok?: boolean }>('/admin/users', {
+      method: 'DELETE',
+      body: JSON.stringify({ username: userId }), // server identifies by username
+    }),
+  resetUserPassword: (userId: string, password: string) =>
+    request<{ ok?: boolean }>('/admin/users/password', {
+      method: 'POST',
+      body: JSON.stringify({ username: userId, password }),
+    }),
+  listFiles: (vaultId: string, includeDeleted: boolean) =>
+    request<FileEntry[]>(
+      `/files?vault_id=${encodeURIComponent(vaultId)}&include_deleted=${includeDeleted}`
+    ),
+  listVersions: (vaultId: string, path: string) =>
+    request<VersionEntry[]>(
+      `/versions?vault_id=${encodeURIComponent(vaultId)}&path=${encodeURIComponent(path)}`
+    ),
+  listLocks: (vaultId: string) =>
+    request<LockEntry[]>(`/locks?vault_id=${encodeURIComponent(vaultId)}`),
+  forceUnlock: (vaultId: string, path: string, reason: string) =>
     request<{ ok?: boolean }>('/locks/force', {
       method: 'POST',
       body: JSON.stringify({ vault_id: vaultId, path, reason }),
     }),
-  downloadUrl: (vaultId: number, path: string, version?: number) =>
-    `${API_BASE}/files/download?vault_id=${vaultId}&path=${encodeURIComponent(path)}` +
+  downloadUrl: (vaultId: string, path: string, version?: number) =>
+    `${API_BASE}/files/download?vault_id=${encodeURIComponent(vaultId)}&path=${encodeURIComponent(path)}` +
     (version !== undefined ? `&version=${version}` : ''),
-  previewUrl: (vaultId: number, path: string, version?: number) =>
-    `${API_BASE}/files/preview?vault_id=${vaultId}&path=${encodeURIComponent(path)}` +
+  previewUrl: (vaultId: string, path: string, version?: number) =>
+    `${API_BASE}/files/preview?vault_id=${encodeURIComponent(vaultId)}&path=${encodeURIComponent(path)}` +
     (version !== undefined ? `&version=${version}` : ''),
-  streamUrl: (vaultId: number) =>
-    `${API_BASE}/changes/stream?vault_id=${vaultId}&token=${encodeURIComponent(getToken() || '')}`,
+  streamUrl: (vaultId: string) =>
+    `${API_BASE}/changes/stream?vault_id=${encodeURIComponent(vaultId)}&token=${encodeURIComponent(getToken() || '')}`, 
   getUpdateLatest: () =>
     request<{
       tag: string

@@ -32,10 +32,24 @@ pub(crate) enum UiMsg {
         path: PathBuf,
         tag: String,
     },
+    /// Update check/download error — routed to update dialog state.
+    UpdateError(String),
     Error(String),
 }
 
 // ---------- server HTTP helpers (blocking, run on worker threads) ----------
+
+/// Format a non-success HTTP response for the wizard/status line, preferring
+/// the server's JSON `message`/`error` field and falling back to a generic
+/// message when the body is missing or not an object.
+pub(crate) fn api_error_message(status: u16, body: &serde_json::Value) -> String {
+    let msg = body
+        .get("message")
+        .or_else(|| body.get("error"))
+        .and_then(|m| m.as_str())
+        .unwrap_or("request failed");
+    format!("HTTP {status}: {msg}")
+}
 
 pub(crate) fn api_json(
     method: &str,
@@ -61,15 +75,15 @@ pub(crate) fn api_json(
     }
     let resp = req.send().map_err(|e| format!("network: {e}"))?;
     let status = resp.status();
-    let v: serde_json::Value = resp.json().map_err(|e| format!("bad json: {e}"))?;
+    let text = resp.text().map_err(|e| format!("read body: {e}"))?;
+    // Parse best-effort so non-JSON error bodies still surface the HTTP status.
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     if !status.is_success() {
-        let msg = v
-            .get("message")
-            .or_else(|| v.get("error"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("request failed")
-            .to_string();
-        return Err(format!("HTTP {}: {}", status.as_u16(), msg));
+        return Err(api_error_message(status.as_u16(), &v));
+    }
+    if v.is_null() {
+        let preview: String = text.trim().chars().take(80).collect();
+        return Err(format!("bad json response: {preview}"));
     }
     Ok(v)
 }
@@ -116,5 +130,30 @@ impl Ipc {
 
     pub(crate) fn call(&self, req: Request) {
         let _ = self.tx.send(req);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_message_prefers_message_then_error_then_fallback() {
+        assert_eq!(
+            api_error_message(400, &serde_json::json!({"message": "invalid input"})),
+            "HTTP 400: invalid input"
+        );
+        assert_eq!(
+            api_error_message(404, &serde_json::json!({"error": "not found"})),
+            "HTTP 404: not found"
+        );
+        assert_eq!(
+            api_error_message(502, &serde_json::Value::Null),
+            "HTTP 502: request failed"
+        );
+        assert_eq!(
+            api_error_message(500, &serde_json::json!({"message": 7})),
+            "HTTP 500: request failed"
+        );
     }
 }

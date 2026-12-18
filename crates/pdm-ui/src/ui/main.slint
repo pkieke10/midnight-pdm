@@ -344,7 +344,7 @@ export component MainWindow inherits Window {
     }
 
     // ================= update dialog =================
-    if root.show-update : Rectangle {
+    if root.show-update && root.update-tag != "" : Rectangle {
         x: (root.width - 480px) / 2;
         y: (root.height - 240px) / 2 - 40px;
         width: 480px;
@@ -363,7 +363,7 @@ export component MainWindow inherits Window {
                 font-size: 15px;
                 font-weight: 600;
             }
-            if root.update-tag != "" : VerticalLayout {
+            VerticalLayout {
                 spacing: 6px;
                 Text {
                     text: "Version " + root.update-tag + " is available";
@@ -397,10 +397,41 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+    if root.show-update && root.update-tag == "" : Rectangle {
+        x: (root.width - 480px) / 2;
+        y: (root.height - 160px) / 2 - 40px;
+        width: 480px;
+        height: 160px;
+        background: #161d2c;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: #33405e;
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
             Text {
-                text: root.update-msg;
-                color: #8b96ad;
-                font-size: 12px;
+                text: "Software Update";
+                color: #e8ecf4;
+                font-size: 15px;
+                font-weight: 600;
+            }
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: root.update-msg;
+                    color: #8b96ad;
+                    font-size: 12px;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "Close";
+                        clicked => { root.upd-later(); }
+                    }
+                }
             }
         }
     }

@@ -14,18 +14,9 @@ async fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
-    let config_path = args
-        .iter()
-        .position(|a| a == "--config" || a == "-c")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-        .or_else(|| {
-            std::env::var("PDM_CONFIG")
-                .ok()
-                .map(|s| Box::leak(s.into_boxed_str()) as &str)
-        });
+    let config_path = config_path_from_args(&args, std::env::var("PDM_CONFIG").ok());
 
-    let cfg = config::load(config_path)?;
+    let cfg = config::load(config_path.as_deref())?;
     std::fs::create_dir_all(&cfg.data_dir)?;
 
     // SQLite (postgres driver is a documented future extension)
@@ -41,7 +32,7 @@ async fn main() -> Result<()> {
     // Bootstrap admin user on first run.
     if db.user_count()? == 0 {
         let admin_token = std::env::var("PDM_ADMIN_TOKEN").unwrap_or_else(|_| {
-            let t = uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string();
+            let t = api::new_token();
             tracing::warn!("no users exist; generated admin token (save it!): {t}");
             t
         });
@@ -146,10 +137,15 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler")
-            .recv()
-            .await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
@@ -158,4 +154,48 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     tracing::info!("shutdown signal received");
+}
+
+/// Extract `--config <path>` / `-c <path>` from argv, falling back to
+/// `PDM_CONFIG`. A trailing flag without a value is ignored.
+fn config_path_from_args(args: &[String], env: Option<String>) -> Option<String> {
+    args.iter()
+        .position(|a| a == "--config" || a == "-c")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .or(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args<const N: usize>(items: [&str; N]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn config_path_flag_variants() {
+        assert_eq!(
+            config_path_from_args(&args(["pdm-server", "--config", "/etc/pdm.toml"]), None),
+            Some("/etc/pdm.toml".into())
+        );
+        assert_eq!(
+            config_path_from_args(&args(["pdm-server", "-c", "a.toml"]), None),
+            Some("a.toml".into())
+        );
+    }
+
+    #[test]
+    fn config_path_env_fallback_and_missing_value() {
+        assert_eq!(
+            config_path_from_args(&args(["pdm-server"]), Some("/env.toml".into())),
+            Some("/env.toml".into())
+        );
+        assert_eq!(
+            config_path_from_args(&args(["pdm-server", "--config"]), Some("/env.toml".into())),
+            Some("/env.toml".into())
+        );
+        assert_eq!(config_path_from_args(&args(["pdm-server"]), None), None);
+    }
 }

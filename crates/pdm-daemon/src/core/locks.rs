@@ -9,6 +9,12 @@ impl Daemon {
             .client
             .locks_list(Some(&[rel.as_str().to_string()]))
             .await?;
+        let fs = self.fs_path(rel);
+        let previous_state = self
+            .state
+            .get_file(rel.as_str())?
+            .map(|f| f.sync_state)
+            .unwrap_or_default();
         if let Some(l) = locks.first() {
             let is_me = l.owner_device == self.cfg.device_id;
             self.state.set_lock_state(
@@ -18,15 +24,23 @@ impl Daemon {
                 Some(l.expires_at),
                 is_me,
             )?;
-            enforce_readonly(&self.fs_path(rel), !is_me)?;
+            enforce_readonly(&fs, !is_me)?;
             if !is_me {
                 self.state
                     .set_sync_state(rel.as_str(), "LOCKED_OTHER", None)?;
+            } else if previous_state == "LOCKED_OTHER" {
+                self.state.set_sync_state(rel.as_str(), "SYNCED", None)?;
             }
         } else {
             self.state
                 .set_lock_state(rel.as_str(), None, None, None, false)?;
-            // leave file permissions; next writer sets them
+            if previous_state == "LOCKED_OTHER" {
+                self.state.set_sync_state(rel.as_str(), "SYNCED", None)?;
+            }
+            // A released lock must make the local file writable again so
+            // later remote versions can replace it (notably on Windows,
+            // where replacing a read-only file fails).
+            enforce_readonly(&fs, false)?;
         }
         Ok(())
     }

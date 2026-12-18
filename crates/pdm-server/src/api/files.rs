@@ -1,23 +1,21 @@
 //! File/version/change listing, manifest fetch, delete.
 
 use axum::extract::{Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use pdm_core::manifest::Manifest;
 use serde::Deserialize;
 
 use super::dto::{ChangeDto, ChangesQuery, FileDto, ListFilesQuery, PathQuery, VersionDto};
-use super::{err, not_found, notify, resolve_vault, AppState, AuthUser};
+use super::{err, not_found, notify, require_writer, resolve_vault, AppState, AuthUser};
 
 pub async fn delete_file(
     State(state): State<AppState>,
     auth: AuthUser,
     Query(q): Query<PathQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if auth.0.role == "readonly" {
-        return Err((StatusCode::FORBIDDEN, "readonly user".into()));
-    }
+    require_writer(&auth.0)?;
     let vault_id = resolve_vault(&state, &q.vault_id)?;
     state.db.mark_deleted(&vault_id, &q.path).map_err(err)?;
     notify(&state, &vault_id);
@@ -161,12 +159,14 @@ async fn resolve_file_manifest(
     Ok((v, manifest))
 }
 
-/// Fetch+decode every chunk of a manifest into memory-bounded items:
-/// (chunk entry, stored bytes, codec). Caller streams/verifies.
+type ChunkItem = (pdm_core::manifest::ChunkEntry, Vec<u8>, String);
+
+/// Fetch every chunk referenced by `manifest` from the blob store,
+/// retaining the stored bytes and their codec. Caller streams/verifies.
 fn load_chunk_items(
     state: &AppState,
     manifest: &Manifest,
-) -> Result<Vec<(pdm_core::manifest::ChunkEntry, Vec<u8>, String)>, (StatusCode, String)> {
+) -> Result<Vec<ChunkItem>, (StatusCode, String)> {
     let mut items = Vec::with_capacity(manifest.chunks.len());
     for c in &manifest.chunks {
         let stored = state
@@ -211,8 +211,21 @@ fn decode_chunk(
     Ok(raw)
 }
 
-fn basename(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_string()
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Make a filename safe to embed in a quoted Content-Disposition value.
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '"' | '\\' | '/' | ';') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Download a file version assembled from CAS chunks (streamed).
@@ -225,7 +238,7 @@ pub async fn download_file(
     let (v, manifest) = resolve_file_manifest(&state, &q.vault_id, &q.path, q.version).await?;
     let items = load_chunk_items(&state, &manifest)?;
     let file_hash = manifest.file_hash.clone();
-    let name = basename(&q.path);
+    let name = sanitize_filename(basename(&q.path));
 
     let stream = async_stream::stream! {
         for (entry, stored, codec) in items {
@@ -242,14 +255,17 @@ pub async fn download_file(
     let headers = resp.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        "application/octet-stream".parse().unwrap(),
+        HeaderValue::from_static("application/octet-stream"),
     );
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"{name}\"").parse().unwrap(),
-    );
-    headers.insert("x-pdm-version", v.version.to_string().parse().unwrap());
-    headers.insert("x-pdm-file-hash", file_hash.parse().unwrap());
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&v.version.to_string()) {
+        headers.insert("x-pdm-version", value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&file_hash) {
+        headers.insert("x-pdm-file-hash", value);
+    }
     Ok(resp)
 }
 
@@ -288,4 +304,20 @@ pub async fn preview_file(
         return Err((StatusCode::CONFLICT, "assembled file hash mismatch".into()));
     }
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], bytes).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basename_and_filename_sanitizing() {
+        assert_eq!(basename("Parts/Bracket.sldprt"), "Bracket.sldprt");
+        assert_eq!(basename("flat.txt"), "flat.txt");
+        assert_eq!(
+            sanitize_filename("bad\"name\r\n;evil\\x"),
+            "bad_name___evil_x"
+        );
+        assert_eq!(sanitize_filename("Bracket.sldprt"), "Bracket.sldprt");
+    }
 }

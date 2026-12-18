@@ -3,21 +3,31 @@
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
+use std::collections::HashSet;
 
 use super::dto::{ForceUnlockReq, LockBatchResp, LockInfoDto, LockReq, LockResultDto, LocksQuery};
-use super::{err, is_admin, notify, resolve_vault, AppState, AuthUser};
+use super::{err, is_admin, notify, require_writer, resolve_vault, AppState, AuthUser};
 use crate::db;
+
+/// Upper bound for a client-requested lease TTL (7 days).
+const MAX_LEASE_TTL_SECS: i64 = 7 * 24 * 3600;
+
+/// Resolve the effective lease TTL: request override (bounded to 1s..=7d)
+/// or the server-configured default.
+fn effective_ttl(requested: Option<i64>, default_ttl: i64) -> i64 {
+    requested
+        .unwrap_or(default_ttl)
+        .clamp(1, MAX_LEASE_TTL_SECS)
+}
 
 pub async fn acquire_locks(
     State(state): State<AppState>,
     auth: AuthUser,
     Json(req): Json<LockReq>,
 ) -> Result<Json<LockBatchResp>, (StatusCode, String)> {
-    if auth.0.role == "readonly" {
-        return Err((StatusCode::FORBIDDEN, "readonly user".into()));
-    }
+    require_writer(&auth.0)?;
     let vault_id = resolve_vault(&state, &req.vault_id)?;
-    let ttl = req.ttl_secs.unwrap_or(state.config.default_lease_ttl_secs);
+    let ttl = effective_ttl(req.ttl_secs, state.config.default_lease_ttl_secs);
     let device = req.device_id.clone().unwrap_or_default();
     let mut results = Vec::new();
     for path in &req.paths {
@@ -64,11 +74,14 @@ pub async fn release_locks(
     auth: AuthUser,
     Json(req): Json<LockReq>,
 ) -> Result<Json<LockBatchResp>, (StatusCode, String)> {
+    require_writer(&auth.0)?;
     let vault_id = resolve_vault(&state, &req.vault_id)?;
-    let released = state
+    let released: HashSet<String> = state
         .db
         .release_locks(&vault_id, &req.paths, &auth.0.id)
-        .map_err(err)?;
+        .map_err(err)?
+        .into_iter()
+        .collect();
     let results = req
         .paths
         .iter()
@@ -94,8 +107,9 @@ pub async fn heartbeat_locks(
     auth: AuthUser,
     Json(req): Json<LockReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    require_writer(&auth.0)?;
     let vault_id = resolve_vault(&state, &req.vault_id)?;
-    let ttl = req.ttl_secs.unwrap_or(state.config.default_lease_ttl_secs);
+    let ttl = effective_ttl(req.ttl_secs, state.config.default_lease_ttl_secs);
     let device = req.device_id.clone().unwrap_or_default();
     let n = state
         .db
@@ -153,4 +167,15 @@ pub async fn force_unlock(
     Ok(Json(serde_json::json!({ "released": existed })))
 }
 
-// ---------- embedded web UI ----------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ttl_is_use_default_and_clamped() {
+        assert_eq!(effective_ttl(None, 7200), 7200);
+        assert_eq!(effective_ttl(Some(60), 7200), 60);
+        assert_eq!(effective_ttl(Some(-5), 7200), 1);
+        assert_eq!(effective_ttl(Some(i64::MAX), 7200), MAX_LEASE_TTL_SECS);
+    }
+}

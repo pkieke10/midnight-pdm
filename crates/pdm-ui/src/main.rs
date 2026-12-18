@@ -18,6 +18,48 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+// ---------- pure helpers ----------
+
+/// Split a comma-separated extension list, trimming blanks and deduplicating
+/// while preserving the user's order.
+fn parse_extensions(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| seen.insert((*s).to_string()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Glyph shown in the status column for a daemon sync state.
+fn status_icon(state: SyncState) -> &'static str {
+    match state {
+        SyncState::Synced => "✓",
+        SyncState::LocalModified => "●",
+        SyncState::Syncing => "↻",
+        SyncState::Conflict => "⚠",
+        SyncState::LockedOther => "🔒",
+        SyncState::Error => "✗",
+        SyncState::Unknown => "?",
+    }
+}
+
+/// Text shown in the lock column: our own lock, the other owner's name, or
+/// empty when unlocked.
+fn lock_label(is_locked_by_me: bool, locked_by_user: Option<&str>) -> String {
+    if is_locked_by_me {
+        "me".to_string()
+    } else {
+        locked_by_user.unwrap_or_default().to_string()
+    }
+}
+
+/// Case-insensitive substring filter over row paths.
+fn matches_filter(path: &str, filter_lower: &str) -> bool {
+    filter_lower.is_empty() || path.to_lowercase().contains(filter_lower)
+}
+
 // ---------- app ----------
 
 struct PdmApp {
@@ -202,11 +244,25 @@ impl PdmApp {
                         self.update_info = Some(info);
                         self.update_msg = "update available".into();
                     }
-                    Some(_) => self.update_msg = "up to date".into(),
-                    None => self.update_msg = "update check failed".into(),
+                    Some(_) => {
+                        // no newer version — clear stale info and show up-to-date
+                        self.update_info = None;
+                        self.update_dl = None;
+                        self.update_msg = "up to date".into();
+                    }
+                    None => {
+                        self.update_info = None;
+                        self.update_dl = None;
+                        self.update_msg = "update check failed".into();
+                    }
                 },
                 UiMsg::UpdateFile { path, tag } => {
                     self.apply_update(&path, &tag);
+                }
+                UiMsg::UpdateError(e) => {
+                    self.update_msg = e;
+                    self.update_dl = None;
+                    self.dirty = true;
                 }
                 UiMsg::OpResult(r) => {
                     self.status_msg = if r.ok {
@@ -291,28 +347,12 @@ impl PdmApp {
         let rows: Vec<FileRow> = self
             .statuses
             .iter()
-            .filter(|s| filter.is_empty() || s.path.to_lowercase().contains(&filter))
-            .map(|s| {
-                let icon = match s.sync_state {
-                    SyncState::Synced => "✓",
-                    SyncState::LocalModified => "●",
-                    SyncState::Syncing => "↻",
-                    SyncState::Conflict => "⚠",
-                    SyncState::LockedOther => "🔒",
-                    SyncState::Error => "✗",
-                    SyncState::Unknown => "?",
-                };
-                let lock = if s.is_locked_by_me {
-                    "me".to_string()
-                } else {
-                    s.locked_by_user.clone().unwrap_or_default()
-                };
-                FileRow {
-                    icon: icon.into(),
-                    version: s.version.to_string().into(),
-                    lock: lock.into(),
-                    path: s.path.clone().into(),
-                }
+            .filter(|s| matches_filter(&s.path, &filter))
+            .map(|s| FileRow {
+                icon: status_icon(s.sync_state).into(),
+                version: s.version.to_string().into(),
+                lock: lock_label(s.is_locked_by_me, s.locked_by_user.as_deref()).into(),
+                path: s.path.clone().into(),
             })
             .collect();
         self.ui.set_files(ModelRc::new(VecModel::from(rows)));
@@ -478,17 +518,12 @@ impl PdmApp {
     }
 
     fn wiz_server_base(&self) -> String {
-        self.wiz_server.trim_end_matches('/').to_string()
+        actions::server_base(&self.wiz_server)
     }
 
     /// Save & Start: persist client.toml, reload daemon, close wizard.
     fn wizard_save(&mut self) {
-        let exts: Vec<String> = self
-            .wiz_exts
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let exts = parse_extensions(&self.wiz_exts);
         self.cfg.server_url = self.wiz_server_base();
         self.cfg.token = self.wiz_token.clone();
         self.cfg.username = self.wiz_user.clone();
@@ -563,10 +598,16 @@ fn init_file_log() {
     struct FileMakeWriter(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
     impl std::io::Write for FileMakeWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(buf)
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write(buf)
         }
         fn flush(&mut self) -> std::io::Result<()> {
-            self.0.lock().unwrap().flush()
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flush()
         }
     }
     impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FileMakeWriter {
@@ -587,7 +628,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_file_log();
 
     let ui = MainWindow::new()?;
-    let app = Rc::new(RefCell::new(PdmApp::new(ui.as_weak().upgrade().unwrap())));
+    let window = ui.as_weak().upgrade().expect("main window is alive");
+    let app = Rc::new(RefCell::new(PdmApp::new(window)));
 
     // ---------- wire callbacks ----------
     {
@@ -685,4 +727,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     ui.run()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extensions_are_trimmed_deduped_and_keep_order() {
+        assert_eq!(
+            parse_extensions(" .sldprt, .sldasm ,, .sldprt, .slddrw "),
+            vec![".sldprt", ".sldasm", ".slddrw"]
+        );
+        assert!(parse_extensions(" , , ").is_empty());
+        assert!(parse_extensions("").is_empty());
+    }
+
+    #[test]
+    fn every_sync_state_has_a_distinct_icon() {
+        let states = [
+            SyncState::Synced,
+            SyncState::LocalModified,
+            SyncState::Syncing,
+            SyncState::Conflict,
+            SyncState::LockedOther,
+            SyncState::Error,
+            SyncState::Unknown,
+        ];
+        let icons: Vec<&str> = states.into_iter().map(status_icon).collect();
+        assert_eq!(icons.len(), 7);
+        for (i, icon) in icons.iter().enumerate() {
+            assert!(!icon.is_empty());
+            assert!(!icons[..i].contains(icon));
+        }
+    }
+
+    #[test]
+    fn lock_label_prefers_own_lock_then_owner() {
+        assert_eq!(lock_label(true, Some("someone-else")), "me");
+        assert_eq!(lock_label(false, Some("alice")), "alice");
+        assert_eq!(lock_label(false, None), "");
+    }
+
+    #[test]
+    fn filter_is_case_insensitive_and_matches_subpaths() {
+        assert!(matches_filter("Parts/Bracket.sldprt", ""));
+        assert!(matches_filter("Parts/Bracket.sldprt", "bracket"));
+        assert!(matches_filter("Parts/Bracket.sldprt", "parts/"));
+        assert!(!matches_filter("Parts/Bracket.sldprt", "assembly"));
+    }
 }

@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// Server configuration loaded from a TOML file (see `deploy/server.toml`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     #[serde(default = "default_bind")]
@@ -109,21 +110,22 @@ struct BackupSection {
     retain_snapshots: Option<usize>,
 }
 
+/// Load server config from `path`, or built-in defaults when `None`.
 pub fn load(path: Option<&str>) -> anyhow::Result<ServerConfig> {
-    let cfg = match path {
+    match path {
         Some(p) => {
             let text = std::fs::read_to_string(p)
                 .map_err(|e| anyhow::anyhow!("cannot read config {p}: {e}"))?;
-            toml::from_str::<FileConfig>(&text)?
+            parse(&text)
         }
-        None => FileConfig {
-            server: None,
-            database: None,
-            storage: None,
-            locks: None,
-            backup: None,
-        },
-    };
+        None => parse(""),
+    }
+}
+
+/// Parse server config from TOML text. Missing sections/keys fall back to
+/// defaults; an empty string yields a valid default configuration.
+pub fn parse(text: &str) -> anyhow::Result<ServerConfig> {
+    let cfg = toml::from_str::<FileConfig>(text)?;
 
     let data_dir = cfg
         .server
@@ -185,17 +187,102 @@ pub fn load(path: Option<&str>) -> anyhow::Result<ServerConfig> {
 }
 
 impl ServerConfig {
+    /// Path to the SQLite database (explicit `sqlite_path` or `<data_dir>/pdm.db`).
     pub fn resolved_sqlite_path(&self) -> PathBuf {
         self.sqlite_path
             .clone()
             .unwrap_or_else(|| self.data_dir.join("pdm.db"))
     }
+    /// Directory holding CAS chunks (explicit `local_blobs_dir` or `<data_dir>/blobs`).
     pub fn resolved_blobs_dir(&self) -> PathBuf {
         self.local_blobs_dir
             .clone()
             .unwrap_or_else(|| self.data_dir.join("blobs"))
     }
+    /// Directory holding manifest JSON files under `data_dir`.
     pub fn manifests_dir(&self) -> PathBuf {
         self.data_dir.join("manifests")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_config_uses_defaults() {
+        let cfg = parse("").unwrap();
+        assert_eq!(cfg.bind_addr, "0.0.0.0:8443");
+        assert_eq!(cfg.db_driver, "sqlite");
+        assert_eq!(cfg.blob_backend, "local");
+        assert_eq!(cfg.default_lease_ttl_secs, 7200);
+        assert_eq!(cfg.heartbeat_interval_secs, 60);
+        assert!(cfg.allow_admin_force_unlock);
+        assert!(!cfg.backup_enabled);
+        assert_eq!(cfg.backup_interval_minutes, 60);
+        assert_eq!(cfg.retain_snapshots, 168);
+        assert_eq!(cfg.resolved_sqlite_path(), cfg.data_dir.join("pdm.db"));
+        assert_eq!(cfg.resolved_blobs_dir(), cfg.data_dir.join("blobs"));
+        assert_eq!(cfg.manifests_dir(), cfg.data_dir.join("manifests"));
+    }
+
+    #[test]
+    fn full_config_overrides_every_section() {
+        let cfg = parse(
+            r#"
+[server]
+bind_addr = "127.0.0.1:9000"
+data_dir = "/srv/pdm"
+tls_cert_path = "/cert.pem"
+tls_key_path = "/key.pem"
+
+[database]
+driver = "sqlite"
+sqlite_path = "/srv/db/pdm.db"
+
+[storage]
+backend = "local"
+local_blobs_dir = "/srv/blobs"
+
+[locks]
+default_lease_ttl_secs = 1800
+heartbeat_interval_secs = 30
+allow_admin_force_unlock = false
+
+[backup]
+enabled = true
+interval_minutes = 15
+destination_dir = "/srv/backups"
+retain_snapshots = 7
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.bind_addr, "127.0.0.1:9000");
+        assert_eq!(cfg.data_dir, PathBuf::from("/srv/pdm"));
+        assert_eq!(cfg.tls_cert_path.as_deref(), Some("/cert.pem"));
+        assert_eq!(cfg.tls_key_path.as_deref(), Some("/key.pem"));
+        assert_eq!(cfg.resolved_sqlite_path(), PathBuf::from("/srv/db/pdm.db"));
+        assert_eq!(cfg.resolved_blobs_dir(), PathBuf::from("/srv/blobs"));
+        assert_eq!(cfg.default_lease_ttl_secs, 1800);
+        assert_eq!(cfg.heartbeat_interval_secs, 30);
+        assert!(!cfg.allow_admin_force_unlock);
+        assert!(cfg.backup_enabled);
+        assert_eq!(cfg.backup_interval_minutes, 15);
+        assert_eq!(
+            cfg.backup_destination_dir,
+            Some(PathBuf::from("/srv/backups"))
+        );
+        assert_eq!(cfg.retain_snapshots, 7);
+    }
+
+    #[test]
+    fn invalid_toml_is_rejected() {
+        assert!(parse("not = [valid").is_err());
+    }
+
+    #[test]
+    fn load_missing_file_errors() {
+        let err = load(Some("/definitely/not/a/config.toml")).unwrap_err();
+        assert!(err.to_string().contains("cannot read config"));
     }
 }
