@@ -3,12 +3,11 @@ name = "pdm-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Midnight PDM desktop UI (egui)"
+description = "Midnight PDM desktop UI (Slint)"
 
 [dependencies]
 pdm-ipc.workspace = true
-egui = "0.31"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-winit-femtovg", "compat-1-18"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -25,3 +24,6 @@ windows-sys = { version = "0.60", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Foundation",
 ] }
+
+[build-dependencies]
+slint-build = "1"

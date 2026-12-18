@@ -1,0 +1,551 @@
+// Midnight PDM desktop UI — dark theme, Slint.
+import { Button, LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
+
+export struct FileRow {
+    icon: string,
+    version: string,
+    lock: string,
+    path: string,
+}
+
+export struct VersionRow {
+    label: string,
+    version: int,
+}
+
+export component MainWindow inherits Window {
+    width: 1180px;
+    height: 760px;
+    background: #0e1118;
+    default-font-family: "Sans";
+    default-font-size: 14px;
+
+    // ---------- state pushed from Rust ----------
+    in-out property <string> status-msg: "";
+    in-out property <string> daemon-text: "daemon…";
+    in-out property <bool> daemon-ok: false;
+    in-out property <string> vault-text: "";
+    in-out property <int> pending-count: 0;
+    in-out property <[FileRow]> files: [];
+    in-out property <[VersionRow]> versions: [];
+    in-out property <string> history-title: "";
+    in-out property <bool> show-wizard: false;
+    in-out property <bool> wiz-authed: false;
+    in-out property <bool> wiz-busy: false;
+    in-out property <[string]> vault-names: [];
+    in-out property <int> vault-index: 0;
+    in-out property <string> filter-text: "";
+    in-out property <string> selected-path: "";
+    in-out property <string> wiz-server: "";
+    in-out property <string> wiz-user: "";
+    in-out property <string> wiz-pass: "";
+    in-out property <string> wiz-token: "";
+    in-out property <string> wiz-vault-path: "";
+    in-out property <string> wiz-exts: ".sldprt,.sldasm,.slddrw";
+    in-out property <string> wiz-new-vault: "";
+    in-out property <bool> show-update: false;
+    in-out property <string> update-tag: "";
+    in-out property <string> update-url: "";
+    in-out property <string> update-msg: "";
+    in-out property <bool> update-downloading: false;
+
+    // ---------- callbacks ----------
+    callback poll();
+    callback do-sync();
+    callback do-setup();
+    callback do-check-updates();
+    callback do-lock();
+    callback do-unlock();
+    callback do-history();
+    callback do-restore(int);
+    callback do-close-history();
+    callback row-clicked(string);
+    callback row-lock(string);
+    callback row-unlock(string);
+    callback row-history(string);
+    callback wiz-auth();
+    callback wiz-fetch-vaults();
+    callback wiz-create-vault();
+    callback wiz-save();
+    callback wiz-close();
+    callback wiz-browse();
+    callback wiz-pick(int);
+    callback upd-download();
+    callback upd-later();
+
+    Timer {
+        interval: 50ms;
+        running: true;
+        triggered => { root.poll(); }
+    }
+
+    // ================= header =================
+    Rectangle {
+        x: 0; y: 0; width: 100%; height: 52px;
+        background: #141a26;
+        border-width: 0; border-color: transparent;
+        Rectangle { x: 0; y: 51px; width: 100%; height: 1px; background: #232c40; }
+
+        HorizontalLayout {
+            padding-left: 14px; padding-right: 14px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Text { text: "Midnight PDM"; color: #e8ecf4; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+            }
+            Rectangle {
+                width: 8px; height: 8px; border-radius: 4px;
+                background: root.daemon-ok ? #34d399 : #64748b;
+                vertical-stretch: 0; horizontal-stretch: 0;
+            }
+            Text { text: root.daemon-text; color: #9aa7bd; vertical-alignment: center; }
+            if root.vault-text != "" : Text { text: root.vault-text; color: #64748b; vertical-alignment: center; }
+            Text { text: "pending: \{root.pending-count}"; color: #64748b; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Sync Now";
+                primary: true;
+                clicked => { root.do-sync(); }
+            }
+            Button {
+                text: "Check for Updates";
+                clicked => { root.do-check-updates(); }
+            }
+            Button {
+                text: "Setup";
+                clicked => { root.do-setup(); }
+            }
+        }
+    }
+
+    // ================= status + filter row =================
+    Rectangle {
+        x: 0; y: 52px; width: 100%; height: 40px;
+        background: #10151f;
+        HorizontalLayout {
+            padding-left: 14px; padding-right: 14px;
+            spacing: 12px;
+            Text {
+                text: root.status-msg;
+                color: #8b96ad;
+                font-size: 12px;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            LineEdit {
+                width: 240px;
+                height: 28px;
+                text <=> root.filter-text;
+                placeholder-text: "filter paths…";
+            }
+        }
+    }
+
+    // ================= file list =================
+    Rectangle {
+        x: 0; y: 92px; width: 100%; height: parent.height - 92px - 52px;
+        background: #0e1118;
+
+        VerticalLayout {
+            padding: 8px;
+            spacing: 6px;
+
+            // column header
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px;
+                spacing: 14px;
+                Text { text: ""; width: 24px; }
+                Text { text: "ver"; color: #64748b; font-size: 11px; width: 44px; }
+                Text { text: "lock"; color: #64748b; font-size: 11px; width: 90px; }
+                Text { text: "path"; color: #64748b; font-size: 11px; horizontal-stretch: 1; }
+                Text { text: ""; width: 150px; }
+            }
+            Rectangle { height: 1px; background: #232c40; }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    for row[i] in root.files : Rectangle {
+                        height: 30px;
+                        background: row.path == root.selected-path ? #1b2334 : #121826;
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: row.path == root.selected-path ? #3b4a6b : #1d2637;
+
+                        HorizontalLayout {
+                            padding-left: 10px; padding-right: 8px;
+                            spacing: 14px;
+                            Text {
+                                text: row.icon;
+                                color: row.icon == "✓" ? #34d399
+                                     : row.icon == "⚠" ? #fbbf24
+                                     : row.icon == "✗" ? #f87171
+                                     : row.icon == "🔒" ? #60a5fa
+                                     : #94a3b8;
+                                width: 24px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: row.version;
+                                color: #8b96ad;
+                                font-size: 12px;
+                                width: 44px;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: row.lock;
+                                color: row.lock == "me" ? #34d399 : #8b96ad;
+                                font-size: 12px;
+                                width: 90px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: row.path;
+                                color: #dbe2ee;
+                                font-size: 13px;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Button {
+                                    text: "lock";
+                                                    height: 22px;
+                                    clicked => { root.row-lock(row.path); }
+                                }
+                                Button {
+                                    text: "unlock";
+                                                    height: 22px;
+                                    clicked => { root.row-unlock(row.path); }
+                                }
+                                Button {
+                                    text: "hist";
+                                                    height: 22px;
+                                    clicked => { root.row-history(row.path); }
+                                }
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.row-clicked(row.path); }
+                        }
+                    }
+                }
+            }
+
+            // bottom action bar (was clipped in egui)
+            Rectangle {
+                height: 44px;
+                background: #121826;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #232c40;
+                HorizontalLayout {
+                    padding-left: 10px; padding-right: 10px;
+                    spacing: 8px;
+                    Button {
+                        text: "Lock selected";
+                        enabled: root.selected-path != "";
+                        clicked => { root.do-lock(); }
+                    }
+                    Button {
+                        text: "Unlock & Sync";
+                        enabled: root.selected-path != "";
+                        clicked => { root.do-unlock(); }
+                    }
+                    Button {
+                        text: "History";
+                        enabled: root.selected-path != "";
+                        clicked => { root.do-history(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: root.selected-path == "" ? "— select a file or use row buttons" : "selected: " + root.selected-path;
+                        color: #64748b;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+
+    // ================= history dialog =================
+    if root.history-title != "" : Rectangle {
+        x: (root.width - 620px) / 2;
+        y: (root.height - 420px) / 2;
+        width: 620px;
+        height: 420px;
+        background: #161d2c;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: #33405e;
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            HorizontalLayout {
+                Text {
+                    text: "History: " + root.history-title;
+                    color: #e8ecf4;
+                    font-size: 15px;
+                    font-weight: 600;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Close";
+                    clicked => { root.do-close-history(); }
+                }
+            }
+            Rectangle { height: 1px; background: #2a3550; }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    for v[i] in root.versions : HorizontalLayout {
+                        padding: 4px;
+                        spacing: 14px;
+                        Text { text: "v\{v.version}"; color: #7dd3fc; width: 50px; }
+                        Text { text: v.label; color: #c6cede; horizontal-stretch: 1; overflow: elide; }
+                        Button {
+                            text: "Restore";
+                                    height: 24px;
+                            clicked => { root.do-restore(v.version); }
+                        }
+                    }
+                    if root.versions.length == 0 : Text {
+                        text: "no versions / daemon offline";
+                        color: #64748b;
+                    }
+                }
+            }
+        }
+    }
+
+    // ================= update dialog =================
+    if root.show-update : Rectangle {
+        x: (root.width - 480px) / 2;
+        y: (root.height - 240px) / 2 - 40px;
+        width: 480px;
+        height: 240px;
+        background: #161d2c;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: #33405e;
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+            Text {
+                text: "Software Update";
+                color: #e8ecf4;
+                font-size: 15px;
+                font-weight: 600;
+            }
+            if root.update-tag != "" : VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Version " + root.update-tag + " is available";
+                    color: #c6cede;
+                }
+                if root.update-url != "" : Text {
+                    text: root.update-url;
+                    color: #7dd3fc;
+                    font-size: 12px;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "Download & Install";
+                        primary: true;
+                        enabled: !root.update-downloading;
+                        clicked => { root.upd-download(); }
+                    }
+                    if root.update-downloading : Text {
+                        text: "downloading…";
+                        color: #8b96ad;
+                        vertical-alignment: center;
+                    }
+                    Button {
+                        text: "Later";
+                        clicked => { root.upd-later(); }
+                    }
+                }
+            }
+            Text {
+                text: root.update-msg;
+                color: #8b96ad;
+                font-size: 12px;
+            }
+        }
+    }
+
+    // ================= setup wizard =================
+    if root.show-wizard : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        background: #0b0e14dd;
+
+        Rectangle {
+            x: (root.width - 620px) / 2;
+            y: (root.height - 560px) / 2;
+            width: 620px;
+            height: 560px;
+            background: #161d2c;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: #33405e;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                HorizontalLayout {
+                    Text {
+                        text: "Midnight PDM — Setup";
+                        color: #e8ecf4;
+                        font-size: 17px;
+                        font-weight: 600;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Close";
+                        clicked => { root.wiz-close(); }
+                    }
+                }
+                Text {
+                    text: "Connect this workstation to your pdm-server, pick a vault, choose a local folder.";
+                    color: #8b96ad;
+                    font-size: 12px;
+                }
+
+                // server & account
+                GridLayout {
+                    Text { text: "Server URL"; color: #8b96ad; vertical-alignment: center; }
+                    LineEdit {
+                        text <=> root.wiz-server;
+                        placeholder-text: "https://pdm.example.com:8443";
+                    }
+                    Text { text: "Username"; color: #8b96ad; vertical-alignment: center; }
+                    LineEdit { text <=> root.wiz-user; }
+                    Text { text: "Password"; color: #8b96ad; vertical-alignment: center; }
+                    LineEdit { text <=> root.wiz-pass; input-type: password; placeholder-text: "for web login"; }
+                    Text { text: "API token"; color: #8b96ad; vertical-alignment: center; }
+                    LineEdit { text <=> root.wiz-token; input-type: password; placeholder-text: "daemon/CLI token"; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "Sign in";
+                        primary: true;
+                        enabled: !root.wiz-busy
+                            && root.wiz-server != ""
+                            && root.wiz-user != ""
+                            && (root.wiz-pass != "" || root.wiz-token != "");
+                        clicked => { root.wiz-auth(); }
+                    }
+                    if root.wiz-authed : Text {
+                        text: "✓ authenticated";
+                        color: #34d399;
+                        vertical-alignment: center;
+                    }
+                    if root.wiz-authed : Button {
+                        text: "Reload vaults";
+                        clicked => { root.wiz-fetch-vaults(); }
+                    }
+                    if root.wiz-busy : Text {
+                        text: "working…";
+                        color: #8b96ad;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // vault
+                Text { text: "Vault (stored on the server — pick one or create new):"; color: #c6cede; font-size: 13px; }
+                ScrollView {
+                    height: 120px;
+                    VerticalLayout {
+                        for name[i] in root.vault-names : Rectangle {
+                            height: 28px;
+                            border-radius: 4px;
+                            background: i == root.vault-index ? #1b2334 : transparent;
+                            border-width: 1px;
+                            border-color: i == root.vault-index ? #3b4a6b : transparent;
+                            Text {
+                                x: 8px;
+                                text: (i == root.vault-index ? "●  " : "○  ") + name;
+                                color: i == root.vault-index ? #e8ecf4 : #9aa7bd;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.wiz-pick(i); }
+                            }
+                        }
+                        if root.vault-names.length == 0 : Text {
+                            text: "  sign in and load vaults to choose";
+                            color: #64748b;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.wiz-new-vault;
+                        placeholder-text: "new vault name";
+                    }
+                    Button {
+                        text: "Create vault";
+                        enabled: root.wiz-authed && !root.wiz-busy;
+                        clicked => { root.wiz-create-vault(); }
+                    }
+                }
+
+                // local folder & options
+                GridLayout {
+                    Text { text: "Local vault folder"; color: #8b96ad; vertical-alignment: center; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.wiz-vault-path;
+                            placeholder-text: "/path/to/local/folder";
+                        }
+                        Button {
+                            text: "…";
+                            width: 36px;
+                            clicked => { root.wiz-browse(); }
+                        }
+                    }
+                    Text { text: "Auto-lock extensions"; color: #8b96ad; vertical-alignment: center; }
+                    LineEdit { text <=> root.wiz-exts; }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "Save & Start";
+                        primary: true;
+                        enabled: root.wiz-authed
+                            && root.vault-index >= 0
+                            && root.vault-index < root.vault-names.length
+                            && root.wiz-vault-path != "";
+                        clicked => { root.wiz-save(); }
+                    }
+                    if !root.wiz-authed : Text {
+                        text: "Sign in first — the vault list comes from the server.";
+                        color: #64748b;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+    }
+}

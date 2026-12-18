@@ -1,40 +1,39 @@
-//! Midnight PDM desktop UI (egui). Talks to pdm-daemon over local IPC only.
+//! Midnight PDM desktop UI (Slint). Talks to pdm-daemon over local IPC only.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod update;
-
-use eframe::egui;
-use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+slint::include_modules!();
 
 mod actions;
 mod config;
 mod ipc_client;
 #[cfg(windows)]
 mod tray;
+mod update;
 
 use config::{load_cfg, save_cfg, ClientCfg};
 use ipc_client::{Ipc, UiMsg};
 use pdm_ipc::proto::*;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 // ---------- app ----------
 
 struct PdmApp {
+    ui: MainWindow,
     ipc: Ipc,
-    inbox: Receiver<UiMsg>,
-    inbox_tx: Sender<UiMsg>,
-
+    inbox: std::sync::mpsc::Receiver<UiMsg>,
+    inbox_tx: std::sync::mpsc::Sender<UiMsg>,
+    show_wizard: bool,
     cfg: ClientCfg,
     statuses: Vec<FileStatusDto>,
     daemon: Option<DaemonStatusDto>,
-    show_wizard: bool,
     show_history_for: Option<String>,
     versions: Vec<VersionEntryDto>,
     status_msg: String,
     filter: String,
     selected: Option<String>,
-    // wizard fields
     wiz_server: String,
     wiz_token: String,
     wiz_pass: String,
@@ -47,22 +46,21 @@ struct PdmApp {
     wiz_authed: bool,
     wiz_busy: bool,
     last_refresh: std::time::Instant,
-    /// Throttle for auto-spawning pdm-daemon when it isn't running.
     last_daemon_spawn: std::time::Instant,
     daemon_seen: bool,
     #[cfg(windows)]
-    tray: Option<tray::Tray>,
-    /// Main window HWND, captured each frame for the tray thread.
-    #[cfg(windows)]
     hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
-    // auto-updater
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
     update_info: Option<update::UpdateInfo>,
     update_dl: Option<(String, String)>, // (asset url, tag)
     update_msg: String,
+    /// Bumped whenever UI-visible state changes; poll pushes model then.
+    dirty: bool,
 }
 
 impl PdmApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(ui: MainWindow) -> Self {
         let (ipc, inbox, inbox_tx) = Ipc::spawn();
         let cfg = load_cfg();
         let configured = !cfg.server_url.is_empty()
@@ -91,6 +89,7 @@ impl PdmApp {
         #[cfg(windows)]
         let tray = tray::Tray::new(hwnd.clone());
         let mut app = Self {
+            ui,
             ipc,
             inbox,
             inbox_tx,
@@ -124,6 +123,7 @@ impl PdmApp {
             update_info: None,
             update_dl: None,
             update_msg: String::new(),
+            dirty: true,
         };
         app.refresh_all();
         app
@@ -133,10 +133,12 @@ impl PdmApp {
         self.ipc.call(Request::GetAllStatuses);
         self.ipc.call(Request::GetDaemonStatus);
         self.last_refresh = std::time::Instant::now();
+        self.dirty = true;
     }
 
     fn drain(&mut self) {
         while let Ok(msg) = self.inbox.try_recv() {
+            self.dirty = true;
             match msg {
                 UiMsg::Statuses(v) => self.statuses = v,
                 UiMsg::DaemonStatus(s) => {
@@ -226,460 +228,378 @@ impl PdmApp {
         self.selected.iter().cloned().collect()
     }
 
-    // ---------- wizard helpers ----------
+    /// Pull two-way wizard/filter inputs from the Slint model into Rust state.
+    fn pull_inputs(&mut self) {
+        self.filter = self.ui.get_filter_text().to_string();
+        self.wiz_server = self.ui.get_wiz_server().to_string();
+        self.wiz_user = self.ui.get_wiz_user().to_string();
+        self.wiz_pass = self.ui.get_wiz_pass().to_string();
+        self.wiz_token = self.ui.get_wiz_token().to_string();
+        self.wiz_vault = self.ui.get_wiz_vault_path().to_string();
+        self.wiz_exts = self.ui.get_wiz_exts().to_string();
+        self.wiz_new_vault = self.ui.get_wiz_new_vault().to_string();
+        let idx = self.ui.get_vault_index();
+        if idx >= 0 {
+            self.wiz_vault_sel = idx as usize;
+        }
+    }
+
+    /// Push all visible state into the Slint model.
+    fn sync_ui(&mut self) {
+        // header
+        let (dtext, dok, vtext, pending) = match &self.daemon {
+            Some(d) => (
+                format!(
+                    "{} · {} · pending: {}",
+                    if d.running {
+                        "● daemon"
+                    } else {
+                        "○ daemon"
+                    },
+                    d.vault_path.clone().unwrap_or_default(),
+                    d.pending_actions
+                ),
+                d.running,
+                String::new(),
+                d.pending_actions,
+            ),
+            None => ("daemon unreachable".to_string(), false, String::new(), 0),
+        };
+        self.ui.set_daemon_text(dtext.into());
+        self.ui.set_daemon_ok(dok);
+        self.ui.set_vault_text(vtext.into());
+        self.ui.set_pending_count(pending as i32);
+        self.ui.set_status_msg(self.status_msg.clone().into());
+        self.ui
+            .set_selected_path(self.selected.clone().unwrap_or_default().into());
+
+        // file rows (filter applied)
+        let filter = self.filter.to_lowercase();
+        let rows: Vec<FileRow> = self
+            .statuses
+            .iter()
+            .filter(|s| filter.is_empty() || s.path.to_lowercase().contains(&filter))
+            .map(|s| {
+                let icon = match s.sync_state {
+                    SyncState::Synced => "✓",
+                    SyncState::LocalModified => "●",
+                    SyncState::Syncing => "↻",
+                    SyncState::Conflict => "⚠",
+                    SyncState::LockedOther => "🔒",
+                    SyncState::Error => "✗",
+                    SyncState::Unknown => "?",
+                };
+                let lock = if s.is_locked_by_me {
+                    "me".to_string()
+                } else {
+                    s.locked_by_user.clone().unwrap_or_default()
+                };
+                FileRow {
+                    icon: icon.into(),
+                    version: s.version.to_string().into(),
+                    lock: lock.into(),
+                    path: s.path.clone().into(),
+                }
+            })
+            .collect();
+        self.ui.set_files(ModelRc::new(VecModel::from(rows)));
+
+        // wizard
+        self.ui.set_show_wizard(self.show_wizard);
+        self.ui.set_wiz_authed(self.wiz_authed);
+        self.ui.set_wiz_busy(self.wiz_busy);
+        let names: Vec<SharedString> = self
+            .wiz_vaults
+            .iter()
+            .map(|(_, n)| SharedString::from(n.clone()))
+            .collect();
+        self.ui.set_vault_names(ModelRc::new(VecModel::from(names)));
+        self.ui.set_vault_index(
+            self.wiz_vault_sel
+                .min(self.wiz_vaults.len().saturating_sub(1)) as i32,
+        );
+
+        // history dialog
+        match &self.show_history_for {
+            Some(p) => {
+                self.ui.set_history_title(p.clone().into());
+                let rows: Vec<VersionRow> = self
+                    .versions
+                    .iter()
+                    .map(|v| VersionRow {
+                        label: format!("{} B — {} — {}", v.file_size, v.author, v.comment).into(),
+                        version: v.version as i32,
+                    })
+                    .collect();
+                self.ui.set_versions(ModelRc::new(VecModel::from(rows)));
+            }
+            None => self.ui.set_history_title("".into()),
+        }
+
+        // update dialog
+        self.ui
+            .set_show_update(self.update_info.is_some() || !self.update_msg.is_empty());
+        if let Some(info) = &self.update_info {
+            self.ui.set_update_tag(info.tag.clone().into());
+            self.ui.set_update_url(info.url.clone().into());
+        }
+        self.ui.set_update_msg(self.update_msg.clone().into());
+        self.ui.set_update_downloading(self.update_dl.is_some());
+
+        self.dirty = false;
+    }
+
+    /// Called by the Slint timer every 50ms.
+    fn poll(&mut self) {
+        self.pull_inputs();
+        self.drain();
+        if self.last_refresh.elapsed() > std::time::Duration::from_secs(10) {
+            self.refresh_all();
+        }
+        if self.dirty {
+            self.sync_ui();
+        }
+    }
+
+    // ---------- user actions (wired to Slint callbacks) ----------
+
+    fn do_sync(&mut self) {
+        self.ipc.call(Request::SyncNow { paths: None });
+    }
+
+    fn do_lock(&mut self) {
+        let paths = self.selected_paths();
+        if !paths.is_empty() {
+            self.ipc.call(Request::LockFiles {
+                paths,
+                ttl_secs: None,
+            });
+        }
+    }
+
+    fn do_unlock(&mut self) {
+        let paths = self.selected_paths();
+        if !paths.is_empty() {
+            self.ipc.call(Request::UnlockFiles {
+                paths,
+                commit_if_dirty: true,
+            });
+        }
+    }
+
+    fn do_history(&mut self) {
+        if let Some(p) = self.selected.clone() {
+            self.show_history_for = Some(p.clone());
+            self.versions.clear();
+            self.ipc.call(Request::GetVersionHistory { path: p });
+            self.dirty = true;
+        }
+    }
+
+    fn do_restore(&mut self, version: i32) {
+        if let Some(p) = self.show_history_for.clone() {
+            self.ipc.call(Request::RestoreVersion {
+                path: p,
+                version: version as u64,
+            });
+        }
+    }
+
+    fn do_close_history(&mut self) {
+        self.show_history_for = None;
+        self.versions.clear();
+        self.dirty = true;
+    }
+
+    fn row_clicked(&mut self, path: SharedString) {
+        self.selected = Some(path.to_string());
+        self.dirty = true;
+    }
+
+    fn row_lock(&mut self, path: SharedString) {
+        self.ipc.call(Request::LockFiles {
+            paths: vec![path.to_string()],
+            ttl_secs: None,
+        });
+    }
+
+    fn row_unlock(&mut self, path: SharedString) {
+        self.ipc.call(Request::UnlockFiles {
+            paths: vec![path.to_string()],
+            commit_if_dirty: true,
+        });
+    }
+
+    fn row_history(&mut self, path: SharedString) {
+        let p = path.to_string();
+        self.selected = Some(p.clone());
+        self.show_history_for = Some(p.clone());
+        self.versions.clear();
+        self.ipc.call(Request::GetVersionHistory { path: p });
+        self.dirty = true;
+    }
+
+    fn do_setup(&mut self) {
+        self.show_wizard = true;
+        self.dirty = true;
+    }
+
+    fn wiz_close(&mut self) {
+        self.show_wizard = false;
+        self.dirty = true;
+    }
+
+    fn wiz_browse(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+            self.wiz_vault = p.display().to_string();
+            self.ui.set_wiz_vault_path(self.wiz_vault.clone().into());
+        }
+    }
 
     fn wiz_server_base(&self) -> String {
         self.wiz_server.trim_end_matches('/').to_string()
     }
-}
 
-impl eframe::App for PdmApp {
-    #[cfg_attr(not(windows), allow(unused_variables))]
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.drain();
-        // Capture the native window handle for the tray thread.
-        #[cfg(windows)]
-        {
-            use raw_window_handle::HasWindowHandle as _;
-            if let Ok(h) = frame.window_handle() {
-                if let raw_window_handle::RawWindowHandle::Win32(w) = h.as_raw() {
-                    use std::sync::atomic::Ordering;
-                    self.hwnd.store(w.hwnd.get() as isize, Ordering::Relaxed);
-                }
-            }
+    /// Save & Start: persist client.toml, reload daemon, close wizard.
+    fn wizard_save(&mut self) {
+        let exts: Vec<String> = self
+            .wiz_exts
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.cfg.server_url = self.wiz_server_base();
+        self.cfg.token = self.wiz_token.clone();
+        self.cfg.username = self.wiz_user.clone();
+        self.cfg.vault_path = std::path::PathBuf::from(&self.wiz_vault);
+        self.cfg.vault_id = self.selected_vault_id().unwrap_or_else(|| "main".into());
+        self.cfg.auto_lock_extensions = exts;
+        if let Err(e) = save_cfg(&self.cfg) {
+            self.status_msg = format!("save failed: {e}");
+        } else {
+            self.ipc.call(Request::ReloadConfig);
+            self.status_msg = "configuration saved — daemon restarting".into();
+            self.show_wizard = false;
         }
-        // Close button hides to tray instead of quitting (Windows).
-        #[cfg(windows)]
-        if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.dirty = true;
+    }
+
+    #[cfg(windows)]
+    fn capture_hwnd(&mut self) {
+        use raw_window_handle::HasWindowHandle as _;
+        if self.hwnd.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            return;
         }
-        if self.last_refresh.elapsed() > std::time::Duration::from_secs(10) {
-            self.refresh_all();
-        }
-        ctx.request_repaint_after(std::time::Duration::from_secs(2));
-
-        // ---------- top bar ----------
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Midnight PDM");
-                if let Some(d) = &self.daemon {
-                    ui.separator();
-                    let conn = if d.running {
-                        "● daemon"
-                    } else {
-                        "○ daemon"
-                    };
-                    ui.label(conn);
-                    if let Some(v) = &d.vault_path {
-                        ui.label(format!("vault: {v}"));
-                    }
-                    ui.label(format!("pending: {}", d.pending_actions));
-                } else {
-                    ui.separator();
-                    ui.label("daemon unreachable");
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Setup").clicked() {
-                        self.show_wizard = true;
-                    }
-                    if ui.button("Sync Now").clicked() {
-                        self.ipc.call(Request::SyncNow { paths: None });
-                    }
-                    if ui.button("Check for Updates").clicked() {
-                        self.check_updates();
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label(&self.status_msg);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .hint_text("filter paths…")
-                            .desired_width(240.0),
-                    );
-                });
-            });
-        });
-
-        // ---------- file table ----------
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let mut lock_clicked = false;
-            let mut unlock_clicked = false;
-            let mut hist_clicked = false;
-            let mut row_lock: Option<String> = None;
-            let mut row_unlock: Option<String> = None;
-            let mut row_hist: Option<String> = None;
-            let mut restore_clicked: Option<u64> = None;
-
-            egui::ScrollArea::both()
-                .auto_shrink([false; 2])
-                .show(ui, |ui| {
-                    egui::Grid::new("files").striped(true).show(ui, |ui| {
-                        ui.label("state");
-                        ui.label("ver");
-                        ui.label("lock");
-                        ui.label("path");
-                        ui.end_row();
-                        let filter = self.filter.to_lowercase();
-                        for s in self.statuses.clone() {
-                            if !filter.is_empty() && !s.path.to_lowercase().contains(&filter) {
-                                continue;
-                            }
-                            let state_icon = match s.sync_state {
-                                SyncState::Synced => "✓",
-                                SyncState::LocalModified => "●",
-                                SyncState::Syncing => "↻",
-                                SyncState::Conflict => "⚠",
-                                SyncState::LockedOther => "🔒",
-                                SyncState::Error => "✗",
-                                SyncState::Unknown => "?",
-                            };
-                            ui.label(state_icon);
-                            ui.label(s.version.to_string());
-                            let lock_txt = if s.is_locked_by_me {
-                                "me".to_string()
-                            } else {
-                                s.locked_by_user.clone().unwrap_or_default()
-                            };
-                            ui.label(lock_txt);
-                            let resp = ui.selectable_label(
-                                self.selected.as_deref() == Some(s.path.as_str()),
-                                &s.path,
-                            );
-                            if resp.clicked() {
-                                self.selected = Some(s.path.clone());
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("Lock").clicked() {
-                                    row_lock = Some(s.path.clone());
-                                    ui.close_menu();
-                                }
-                                if ui.button("Unlock & Sync").clicked() {
-                                    row_unlock = Some(s.path.clone());
-                                    ui.close_menu();
-                                }
-                                if ui.button("History").clicked() {
-                                    row_hist = Some(s.path.clone());
-                                    ui.close_menu();
-                                }
-                            });
-                            ui.end_row();
-                        }
-                    });
-                });
-
-            ui.horizontal(|ui| {
-                let sel = self.selected_paths();
-                ui.add_enabled_ui(!sel.is_empty(), |ui| {
-                    if ui.button("Lock").clicked() {
-                        lock_clicked = true;
-                    }
-                    if ui.button("Unlock").clicked() {
-                        unlock_clicked = true;
-                    }
-                    if ui.button("History").clicked() && self.selected.is_some() {
-                        hist_clicked = true;
-                    }
-                });
-                ui.weak(if sel.is_empty() {
-                    "— select a file or right-click a row"
-                } else {
-                    ""
-                });
-                if !self.status_msg.is_empty() {
-                    ui.separator();
-                    ui.weak(&self.status_msg);
-                }
-            });
-
-            if lock_clicked {
-                let paths = self.selected_paths();
-                self.ipc.call(Request::LockFiles {
-                    paths,
-                    ttl_secs: None,
-                });
-            }
-            if unlock_clicked {
-                let paths = self.selected_paths();
-                self.ipc.call(Request::UnlockFiles {
-                    paths,
-                    commit_if_dirty: true,
-                });
-            }
-            if hist_clicked {
-                if let Some(p) = self.selected.clone() {
-                    self.show_history_for = Some(p.clone());
-                    self.ipc.call(Request::GetVersionHistory { path: p });
-                }
-            }
-            // per-row context menu actions
-            if let Some(p) = row_lock {
-                self.ipc.call(Request::LockFiles {
-                    paths: vec![p],
-                    ttl_secs: None,
-                });
-            }
-            if let Some(p) = row_unlock {
-                self.ipc.call(Request::UnlockFiles {
-                    paths: vec![p],
-                    commit_if_dirty: true,
-                });
-            }
-            if let Some(p) = row_hist {
-                self.show_history_for = Some(p.clone());
-                self.ipc.call(Request::GetVersionHistory { path: p });
-            }
-
-            // ---------- history popup ----------
-            if let Some(path) = self.show_history_for.clone() {
-                let mut open = true;
-                egui::Window::new(format!("History: {path}"))
-                    .open(&mut open)
-                    .default_width(560.0)
-                    .show(ctx, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(300.0)
-                            .show(ui, |ui| {
-                                for v in &self.versions {
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!("v{}", v.version));
-                                        ui.label(format!("{} B", v.file_size));
-                                        ui.label(&v.author);
-                                        ui.label(&v.comment);
-                                        if ui.small_button("Restore").clicked() {
-                                            restore_clicked = Some(v.version);
-                                        }
-                                    });
-                                }
-                                if self.versions.is_empty() {
-                                    ui.label("no versions / daemon offline");
-                                }
-                            });
-                    });
-                if !open {
-                    self.show_history_for = None;
-                    self.versions.clear();
-                }
-            }
-            if let Some(v) = restore_clicked {
-                if let Some(p) = self.show_history_for.clone() {
-                    self.ipc.call(Request::RestoreVersion {
-                        path: p,
-                        version: v,
-                    });
-                }
-            }
-        });
-
-        // ---------- update dialog ----------
-        let upd_tag = self.update_info.as_ref().map(|i| i.tag.clone());
-        let upd_url = self
-            .update_info
-            .as_ref()
-            .map(|i| i.url.clone())
-            .unwrap_or_default();
-        let upd_asset = self
-            .update_info
-            .as_ref()
-            .and_then(|i| update::pick_asset(i))
-            .map(|a| a.url.clone());
-        if upd_tag.is_some() || !self.update_msg.is_empty() {
-            egui::Window::new("Software Update")
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 60.0])
-                .show(ctx, |ui| {
-                    if let Some(tag) = &upd_tag {
-                        ui.label(format!(
-                            "Version {tag} is available (you have {})",
-                            env!("CARGO_PKG_VERSION")
-                        ));
-                        if !upd_url.is_empty() {
-                            ui.hyperlink_to("release notes", upd_url.as_str());
-                        }
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if self.update_dl.is_none() && ui.button("Download & Install").clicked()
-                            {
-                                if let Some(u) = upd_asset.clone() {
-                                    self.update_dl = Some((u, tag.clone()));
-                                }
-                                self.start_update_download();
-                            }
-                            if self.update_dl.is_some() {
-                                ui.spinner();
-                            }
-                            if ui.button("Later").clicked() {
-                                self.update_info = None;
-                                self.update_dl = None;
-                                self.update_msg.clear();
-                            }
-                        });
-                    }
-                    if !self.update_msg.is_empty() {
-                        ui.add_space(4.0);
-                        ui.weak(&self.update_msg);
-                    }
-                });
-        }
-
-        // ---------- setup wizard ----------
-        if self.show_wizard {
-            let mut auth_clicked = false;
-            let mut fetch_clicked = false;
-            let mut create_clicked = false;
-            let mut save_clicked = false;
-            let mut close_clicked = false;
-            egui::Window::new("Midnight PDM — Setup")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label("Connect this workstation to your pdm-server, pick a vault, choose a local folder.");
-                    ui.add_space(8.0);
-
-                    // --- server & account ---
-                    egui::Grid::new("wiz_srv").num_columns(2).show(ui, |ui| {
-                        ui.label("Server URL");
-                        ui.add(egui::TextEdit::singleline(&mut self.wiz_server).hint_text("https://pdm.example.com:8443"));
-                        ui.end_row();
-                        ui.label("Username");
-                        ui.text_edit_singleline(&mut self.wiz_user);
-                        ui.end_row();
-                        ui.label("Password");
-                        ui.add(egui::TextEdit::singleline(&mut self.wiz_pass).password(true).hint_text("for web login"));
-                        ui.end_row();
-                        ui.label("— or API token —");
-                        ui.add(egui::TextEdit::singleline(&mut self.wiz_token).password(true).hint_text("daemon/CLI token"));
-                        ui.end_row();
-                    });
-                    ui.horizontal(|ui| {
-                        let can_auth = !self.wiz_busy
-                            && !self.wiz_server.trim().is_empty()
-                            && !self.wiz_user.trim().is_empty()
-                            && (!self.wiz_pass.is_empty() || !self.wiz_token.trim().is_empty());
-                        if ui.add_enabled(can_auth, egui::Button::new("Sign in")).clicked() {
-                            auth_clicked = true;
-                        }
-                        if self.wiz_authed {
-                            ui.label("✓ authenticated");
-                            if ui.button("Reload vaults").clicked() {
-                                fetch_clicked = true;
-                            }
-                        }
-                        if self.wiz_busy {
-                            ui.spinner();
-                            ui.weak("working…");
-                        }
-                    });
-                    ui.add_space(6.0);
-
-                    // --- vault selection ---
-                    ui.label("Vault (stored on the server — pick one or create new):");
-                    if self.wiz_vaults.is_empty() {
-                        ui.weak("  sign in and load vaults to choose");
-                    } else {
-                        let names: Vec<String> = self.wiz_vaults.iter().map(|(_, n)| n.clone()).collect();
-                        egui::ComboBox::from_id_salt("wiz_vault")
-                            .selected_text(if self.wiz_vault_sel < names.len() { &names[self.wiz_vault_sel] } else { "—" })
-                            .show_ui(ui, |ui| {
-                                for (i, n) in names.iter().enumerate() {
-                                    ui.selectable_value(&mut self.wiz_vault_sel, i, n);
-                                }
-                            });
-                    }
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.wiz_new_vault).hint_text("new vault name").desired_width(180.0));
-                        if ui.add_enabled(self.wiz_authed && !self.wiz_busy, egui::Button::new("Create vault")).clicked() {
-                            create_clicked = true;
-                        }
-                    });
-                    ui.add_space(6.0);
-
-                    // --- local folder & options ---
-                    egui::Grid::new("wiz_local").num_columns(2).show(ui, |ui| {
-                        ui.label("Local vault folder");
-                        ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.wiz_vault).hint_text("/path/to/local/folder"));
-                            if ui.button("…").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                    self.wiz_vault = p.display().to_string();
-                                }
-                            }
-                        });
-                        ui.end_row();
-                        ui.label("Auto-lock extensions");
-                        ui.text_edit_singleline(&mut self.wiz_exts);
-                        ui.end_row();
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let can_save = self.wiz_authed
-                            && self.selected_vault_id().is_some()
-                            && !self.wiz_vault.trim().is_empty();
-                        if ui.add_enabled(can_save, egui::Button::new("Save & Start")).clicked() {
-                            save_clicked = true;
-                        }
-                        if ui.button("Close").clicked() {
-                            close_clicked = true;
-                        }
-                    });
-                    if !self.wiz_authed {
-                        ui.weak("Sign in first — the vault list comes from the server.");
-                    }
-                });
-
-            if auth_clicked {
-                self.wizard_authenticate();
-            }
-            if fetch_clicked {
-                self.fetch_vaults();
-            }
-            if create_clicked {
-                self.create_vault();
-            }
-            if save_clicked {
-                let exts: Vec<String> = self
-                    .wiz_exts
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                self.cfg.server_url = self.wiz_server_base();
-                self.cfg.token = self.wiz_token.clone();
-                self.cfg.username = self.wiz_user.clone();
-                self.cfg.vault_path = PathBuf::from(&self.wiz_vault);
-                self.cfg.vault_id = self.selected_vault_id().unwrap_or_else(|| "main".into());
-                self.cfg.auto_lock_extensions = exts;
-                if let Err(e) = save_cfg(&self.cfg) {
-                    self.status_msg = format!("save failed: {e}");
-                } else {
-                    self.ipc.call(Request::ReloadConfig);
-                    self.status_msg = "configuration saved — daemon restarting".into();
-                    self.show_wizard = false;
-                }
-            }
-            if close_clicked {
-                self.show_wizard = false;
+        if let Ok(h) = self.ui.window().window_handle() {
+            if let raw_window_handle::RawWindowHandle::Win32(w) = h.as_raw() {
+                self.hwnd
+                    .store(w.hwnd.get() as isize, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
 }
-fn main() -> eframe::Result<()> {
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter("warn")
         .with_writer(std::io::stderr)
         .init();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 700.0])
-            .with_title("Midnight PDM"),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Midnight PDM",
-        options,
-        Box::new(|cc| Ok(Box::new(PdmApp::new(cc)))),
-    )
+
+    let ui = MainWindow::new()?;
+    let app = Rc::new(RefCell::new(PdmApp::new(ui.as_weak().upgrade().unwrap())));
+
+    // ---------- wire callbacks ----------
+    {
+        let app = app.clone();
+        ui.on_poll(move || app.borrow_mut().poll());
+    }
+    macro_rules! wire {
+        ($cb:ident, $method:ident) => {{
+            let app = app.clone();
+            ui.$cb(move || app.borrow_mut().$method());
+        }};
+        ($cb:ident, $method:ident, $arg:ty) => {{
+            let app = app.clone();
+            ui.$cb(move |a: $arg| app.borrow_mut().$method(a));
+        }};
+    }
+    wire!(on_do_sync, do_sync);
+    wire!(on_do_lock, do_lock);
+    wire!(on_do_unlock, do_unlock);
+    wire!(on_do_history, do_history);
+    wire!(on_do_restore, do_restore, i32);
+    wire!(on_do_close_history, do_close_history);
+    wire!(on_row_clicked, row_clicked, SharedString);
+    wire!(on_row_lock, row_lock, SharedString);
+    wire!(on_row_unlock, row_unlock, SharedString);
+    wire!(on_row_history, row_history, SharedString);
+    wire!(on_do_setup, do_setup);
+    wire!(on_wiz_close, wiz_close);
+    wire!(on_wiz_browse, wiz_browse);
+    {
+        let app = app.clone();
+        ui.on_upd_download(move || {
+            let mut a = app.borrow_mut();
+            // resolve the platform asset URL, then start the download
+            if let Some(info) = &a.update_info {
+                if let Some(asset) = update::pick_asset(info) {
+                    let tag = info.tag.clone();
+                    a.update_dl = Some((asset.url.clone(), tag));
+                    a.dirty = true;
+                }
+            }
+            a.start_update_download();
+        });
+    }
+    {
+        let app = app.clone();
+        ui.on_upd_later(move || {
+            let mut a = app.borrow_mut();
+            a.update_info = None;
+            a.update_dl = None;
+            a.update_msg.clear();
+            a.dirty = true;
+        });
+    }
+    {
+        let app = app.clone();
+        ui.on_do_check_updates(move || app.borrow_mut().check_updates());
+    }
+    {
+        let app = app.clone();
+        ui.on_wiz_auth(move || app.borrow_mut().wizard_authenticate());
+    }
+    {
+        let app = app.clone();
+        ui.on_wiz_fetch_vaults(move || app.borrow_mut().fetch_vaults());
+    }
+    {
+        let app = app.clone();
+        ui.on_wiz_create_vault(move || app.borrow_mut().create_vault());
+    }
+    {
+        let app = app.clone();
+        ui.on_wiz_save(move || {
+            let mut a = app.borrow_mut();
+            a.pull_inputs();
+            a.wizard_save();
+        });
+    }
+
+    // Windows tray: capture HWND once the window is realized.
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        slint::Timer::default().start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(500),
+            move || {
+                let mut a = app.borrow_mut();
+                a.capture_hwnd();
+            },
+        );
+    }
+
+    ui.run()?;
+    Ok(())
 }
