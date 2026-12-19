@@ -31,6 +31,11 @@ pub struct Daemon {
     pub client: ServerClient,
     /// Paths currently being committed (dedup watcher bursts).
     in_flight: Mutex<std::collections::HashSet<String>>,
+    /// Serialize local lock acquisition and release with auto-lock commits.
+    lock_actions: tokio::sync::Mutex<()>,
+    /// Paths explicitly unlocked by the user; don't auto-lock them again in
+    /// this daemon session, even if a delayed create event is still queued.
+    auto_lock_suppressed: tokio::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Daemon {
@@ -52,6 +57,8 @@ impl Daemon {
             cas,
             client,
             in_flight: Mutex::new(std::collections::HashSet::new()),
+            lock_actions: tokio::sync::Mutex::new(()),
+            auto_lock_suppressed: tokio::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -65,6 +72,9 @@ impl Daemon {
     /// `deleted` = file removed from disk.
     pub async fn on_path_changed(&self, rel: &RelPath, deleted: bool, created: bool) {
         let path_str = rel.as_str().to_string();
+        if created {
+            tracing::debug!(path = %path_str, "processing newly created filesystem path");
+        }
         {
             let mut inflight = self.in_flight.lock().unwrap();
             if !inflight.insert(path_str.clone()) {

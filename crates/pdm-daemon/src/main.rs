@@ -92,6 +92,15 @@ async fn main() -> Result<()> {
     ipc::spawn_ipc_server(daemon.clone(), handle.clone());
 
     if cfg.is_configured() {
+        // Capture what was already in the vault before startup network work.
+        // Existing files are imported without auto-lock; a later-created path
+        // may qualify for auto-lock even if initial scanning is still running.
+        let initially_present: std::collections::HashSet<String> = daemon
+            .vault_files_on_disk()
+            .into_iter()
+            .map(|rel| rel.as_str().to_string())
+            .collect();
+
         // initial full sync of remote state
         {
             let d = daemon.clone();
@@ -103,13 +112,16 @@ async fn main() -> Result<()> {
         }
 
         // initial scan: enqueue every existing vault file so a fresh daemon
-        // populates the server with current content.
+        // populates the server with current content. Take a snapshot before
+        // starting the watcher; files absent from this snapshot are new even
+        // if they are created while startup scanning is in progress.
         {
             let d = daemon.clone();
             let ignore = Arc::new(pdm_core::ignore::IgnoreMatcher::new(
                 d.cfg.effective_ignore_patterns(),
             )?);
             let root = d.vault_path().to_path_buf();
+            let scan_snapshot = initially_present.clone();
             let scan_sem = Arc::new(tokio::sync::Semaphore::new(32));
             tokio::spawn(async move {
                 let mut stack = vec![root.clone()];
@@ -132,10 +144,11 @@ async fn main() -> Result<()> {
                             }
                             let d = d.clone();
                             let rel2 = rel.clone();
+                            let is_new_since_snapshot = !scan_snapshot.contains(rel.as_str());
                             let sem = scan_sem.clone();
                             tokio::spawn(async move {
                                 let _permit = sem.acquire().await;
-                                d.on_path_changed(&rel2, false, false).await
+                                d.on_path_changed(&rel2, false, is_new_since_snapshot).await
                             });
                         }
                     }
@@ -151,6 +164,11 @@ async fn main() -> Result<()> {
             )?);
             let debounce = std::time::Duration::from_millis(d.cfg.debounce_ms.max(100));
             let events = watcher::spawn(d.vault_path().to_path_buf(), ignore, debounce)?;
+            // The watcher is now active. Catch files created after the startup
+            // snapshot but before watcher activation and treat only those as
+            // created; existing startup files remain imports, not auto-locks.
+            let paths_after_watcher_start = d.vault_files_on_disk();
+            let d_scan = d.clone();
             tokio::spawn(async move {
                 while let Ok(ev) = events.recv() {
                     match ev {
@@ -188,6 +206,13 @@ async fn main() -> Result<()> {
                                 d.on_path_changed(&rel2, true, false).await;
                             });
                         }
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                for rel in paths_after_watcher_start {
+                    if !initially_present.contains(rel.as_str()) {
+                        d_scan.on_path_changed(&rel, false, true).await;
                     }
                 }
             });

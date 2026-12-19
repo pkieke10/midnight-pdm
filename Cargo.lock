@@ -4110,7 +4110,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-cli"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -4124,7 +4124,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-core"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -4138,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-daemon"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4163,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-ipc"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "interprocess",
  "serde",
@@ -4175,7 +4175,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-server"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4203,7 +4203,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-ui"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "image",

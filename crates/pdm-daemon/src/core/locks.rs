@@ -56,6 +56,17 @@ impl Daemon {
     // ---------- locks (IPC-facing) ----------
 
     pub async fn lock_files(&self, paths: &[String], ttl_secs: Option<u64>) -> LockBatchResult {
+        tracing::info!(paths = ?paths, "explicit lock request from client");
+        let _guard = self.lock_actions.lock().await;
+        self.lock_files_inner(paths, ttl_secs, "explicit").await
+    }
+
+    pub(crate) async fn lock_files_inner(
+        &self,
+        paths: &[String],
+        ttl_secs: Option<u64>,
+        source: &'static str,
+    ) -> LockBatchResult {
         let ttl = ttl_secs.unwrap_or(self.cfg.lock_ttl_secs);
         match self
             .client
@@ -66,6 +77,15 @@ impl Daemon {
                 let mut results = Vec::new();
                 for r in resp.results {
                     let granted = r.status == "granted";
+                    tracing::info!(
+                        path = %r.path,
+                        source,
+                        status = %r.status,
+                        "lock acquire result"
+                    );
+                    if granted {
+                        self.auto_lock_suppressed.lock().await.remove(&r.path);
+                    }
                     let fs = self
                         .cfg
                         .vault_path
@@ -132,6 +152,14 @@ impl Daemon {
     }
 
     pub async fn unlock_files(&self, paths: &[String], commit_if_dirty: bool) -> UnlockBatchResult {
+        // Wait for an in-flight new-file auto-lock + first commit to finish
+        // before releasing, so a delayed watcher task cannot reacquire after
+        // this explicit user action.
+        let _guard = self.lock_actions.lock().await;
+        {
+            let mut suppressed = self.auto_lock_suppressed.lock().await;
+            suppressed.extend(paths.iter().cloned());
+        }
         // Commit before releasing the lease. If commit fails, keep that file
         // locked so its edits are not silently left only on this device.
         let mut commit_errors = std::collections::HashMap::new();
@@ -179,6 +207,7 @@ impl Daemon {
                 let mut out = Vec::with_capacity(paths.len());
                 for r in resp.results {
                     let released = r.status == "released";
+                    tracing::info!(path = %r.path, status = %r.status, "lock release result");
                     if released {
                         // clear local lock bookkeeping so status/UI updates
                         if let Err(e) = self.state.set_lock_state(&r.path, None, None, None, false)

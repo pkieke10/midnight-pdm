@@ -29,6 +29,7 @@ pub fn spawn(
 ) -> std::io::Result<Receiver<VaultEvent>> {
     let (tx, rx) = channel::<VaultEvent>();
     let (raw_tx, raw_rx) = channel::<(PathBuf, bool, bool)>();
+    let (ready_tx, ready_rx) = channel::<std::result::Result<(), String>>();
 
     // notify watcher on its own thread
     let root_for_events = vault_root.clone();
@@ -45,11 +46,16 @@ pub fn spawn(
             Ok(w) => w,
             Err(e) => {
                 tracing::error!("failed to create watcher: {e}");
+                let _ = ready_tx.send(Err(e.to_string()));
                 return;
             }
         };
         if let Err(e) = watcher.watch(&root_for_watch, RecursiveMode::Recursive) {
             tracing::error!("failed to watch {}: {e}", root_for_watch.display());
+            let _ = ready_tx.send(Err(e.to_string()));
+            return;
+        }
+        if ready_tx.send(Ok(())).is_err() {
             return;
         }
         tracing::info!(path = %root_for_watch.display(), "watching vault");
@@ -58,6 +64,18 @@ pub fn spawn(
             std::thread::park();
         }
     });
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return Err(std::io::Error::other(e));
+        }
+        Err(e) => {
+            return Err(std::io::Error::other(format!(
+                "filesystem watcher exited before starting: {e}"
+            )));
+        }
+    }
 
     // debounce thread
     let tx2 = tx.clone();
@@ -126,14 +144,69 @@ fn handle_notify_event(
     _root: &Path,
     tx: &std::sync::mpsc::Sender<(PathBuf, bool, bool)>,
 ) {
-    use notify::event::RemoveKind;
+    use notify::event::{ModifyKind, RemoveKind, RenameMode};
     let _ = RemoveKind::Any; // keep import used across notify versions
-    let created = matches!(ev.kind, EventKind::Create(_));
-    for p in &ev.paths {
+    if matches!(
+        ev.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    ) {
+        tracing::debug!(kind = ?ev.kind, paths = ?ev.paths, "filesystem notification");
+    }
+    for (index, p) in ev.paths.iter().enumerate() {
+        // Many applications save atomically: write a sibling temp file, then
+        // rename it onto the final path. Treat only the rename destination as
+        // created. The commit pipeline's tracked/history checks distinguish a
+        // genuinely new path from a replacement of an existing file.
+        let created = match ev.kind {
+            EventKind::Create(_) => true,
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)) => true,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => index + 1 == ev.paths.len(),
+            _ => false,
+        };
         let deleted = match ev.kind {
             EventKind::Remove(_) => true,
             _ => !p.exists(),
         };
         let _ = tx.send((p.clone(), deleted, created));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{DataChange, ModifyKind, RemoveKind, RenameMode};
+
+    #[test]
+    fn only_filesystem_create_events_are_marked_created() {
+        let (tx, rx) = channel();
+        let path = std::env::current_exe().unwrap();
+        let create =
+            Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(path.clone());
+        handle_notify_event(&create, Path::new("."), &tx);
+        assert_eq!(rx.recv().unwrap(), (path.clone(), false, true));
+
+        let modify = Event::new(EventKind::Modify(notify::event::ModifyKind::Data(
+            DataChange::Content,
+        )))
+        .add_path(path.clone());
+        handle_notify_event(&modify, Path::new("."), &tx);
+        assert_eq!(rx.recv().unwrap(), (path.clone(), false, false));
+
+        let rename_to =
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(path.clone());
+        handle_notify_event(&rename_to, Path::new("."), &tx);
+        assert_eq!(rx.recv().unwrap(), (path.clone(), false, true));
+
+        let source = std::env::current_exe().unwrap();
+        let rename_both = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(source.clone())
+            .add_path(path.clone());
+        handle_notify_event(&rename_both, Path::new("."), &tx);
+        assert_eq!(rx.recv().unwrap(), (source, false, false));
+        assert_eq!(rx.recv().unwrap(), (path.clone(), false, true));
+
+        let remove = Event::new(EventKind::Remove(RemoveKind::File)).add_path(path.clone());
+        handle_notify_event(&remove, Path::new("."), &tx);
+        assert_eq!(rx.recv().unwrap(), (path, true, false));
     }
 }

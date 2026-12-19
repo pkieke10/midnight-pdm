@@ -327,7 +327,7 @@ impl Daemon {
     }
 
     /// Regular files currently on disk under the vault (ignore rules applied).
-    fn vault_files_on_disk(&self) -> Vec<RelPath> {
+    pub(crate) fn vault_files_on_disk(&self) -> Vec<RelPath> {
         self.files_on_disk_under(self.vault_path())
     }
 

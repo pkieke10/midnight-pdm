@@ -62,18 +62,54 @@ impl Daemon {
             .as_ref()
             .is_some_and(|file| file.synced_version > 0);
         if should_auto_lock_new_file(created_event, already_tracked) && self.should_auto_lock(rel) {
-            // Windows save/replace operations can surface as a create event
-            // even for an existing file. The server's version history is the
-            // authoritative guard against re-locking a file after unlock.
-            match self.client.versions(rel.as_str()).await {
-                Ok(versions) if is_remote_file_new(&versions) => {
-                    let _ = self.lock_files(&[rel.as_str().to_string()], None).await;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(path = %rel, "skipping auto-lock because remote file history could not be checked: {e}")
+            // Serialize the entire first-file lock+commit with explicit unlock.
+            // Otherwise an unlock can complete while this task is awaiting the
+            // history check, followed by this delayed task acquiring the lock.
+            let _guard = self.lock_actions.lock().await;
+            let is_suppressed = self
+                .auto_lock_suppressed
+                .lock()
+                .await
+                .contains(rel.as_str());
+            if is_suppressed {
+                tracing::debug!(path = %rel, "skipping auto-lock after explicit unlock");
+            } else {
+                match self.client.versions(rel.as_str()).await {
+                    Ok(versions) if is_remote_file_new(&versions) => {
+                        let is_suppressed = self
+                            .auto_lock_suppressed
+                            .lock()
+                            .await
+                            .contains(rel.as_str());
+                        if is_suppressed {
+                            tracing::debug!(path = %rel, "skipping auto-lock after explicit unlock");
+                        } else {
+                            tracing::info!(path = %rel, "auto-locking newly created file");
+                            let result = self
+                                .lock_files_inner(&[rel.as_str().to_string()], None, "auto")
+                                .await;
+                            for item in result.results {
+                                if item.status != LockStatus::Granted {
+                                    tracing::warn!(
+                                        path = %item.path,
+                                        status = ?item.status,
+                                        message = ?item.message,
+                                        "auto-lock attempt did not grant a lock"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(path = %rel, "skipping auto-lock because remote file history could not be checked: {e}")
+                    }
                 }
             }
+
+            self.state
+                .set_local_modified(rel.as_str(), &hash, size, mtime_ns)?;
+            return self.commit_file(rel).await;
         }
 
         self.state
