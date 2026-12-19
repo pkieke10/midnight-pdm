@@ -7,6 +7,10 @@ fn should_auto_lock_new_file(created_event: bool, already_tracked: bool) -> bool
     created_event && !already_tracked
 }
 
+fn is_remote_file_new(versions: &[crate::server_client::ServerVersion]) -> bool {
+    versions.is_empty()
+}
+
 impl Daemon {
     pub(crate) async fn maybe_commit(&self, rel: &RelPath, created_event: bool) -> Result<()> {
         let fs = self.fs_path(rel);
@@ -58,7 +62,18 @@ impl Daemon {
             .as_ref()
             .is_some_and(|file| file.synced_version > 0);
         if should_auto_lock_new_file(created_event, already_tracked) && self.should_auto_lock(rel) {
-            let _ = self.lock_files(&[rel.as_str().to_string()], None).await;
+            // Windows save/replace operations can surface as a create event
+            // even for an existing file. The server's version history is the
+            // authoritative guard against re-locking a file after unlock.
+            match self.client.versions(rel.as_str()).await {
+                Ok(versions) if is_remote_file_new(&versions) => {
+                    let _ = self.lock_files(&[rel.as_str().to_string()], None).await;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(path = %rel, "skipping auto-lock because remote file history could not be checked: {e}")
+                }
+            }
         }
 
         self.state
@@ -321,7 +336,7 @@ impl Daemon {
 
 #[cfg(test)]
 mod auto_lock_tests {
-    use super::should_auto_lock_new_file;
+    use super::{is_remote_file_new, should_auto_lock_new_file};
 
     #[test]
     fn auto_lock_is_only_requested_for_new_file_create_events() {
@@ -329,5 +344,21 @@ mod auto_lock_tests {
         assert!(!should_auto_lock_new_file(false, false));
         assert!(!should_auto_lock_new_file(true, true));
         assert!(!should_auto_lock_new_file(false, true));
+    }
+
+    #[test]
+    fn existing_remote_history_prevents_auto_lock_after_replacement_events() {
+        assert!(is_remote_file_new(&[]));
+        let history = vec![crate::server_client::ServerVersion {
+            version: 1,
+            manifest_hash: "manifest".into(),
+            file_size: 4,
+            file_hash: "hash".into(),
+            author_user_id: "user".into(),
+            device_id: "device".into(),
+            comment: String::new(),
+            created_at: 0,
+        }];
+        assert!(!is_remote_file_new(&history));
     }
 }
