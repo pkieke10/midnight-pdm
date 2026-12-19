@@ -145,6 +145,7 @@ export const api = {
       tag: string
       url: string
       published_at: string
+      current_version: string
       assets: { name: string; browser_download_url: string; size: number }[]
     }>('/update/latest'),
 }

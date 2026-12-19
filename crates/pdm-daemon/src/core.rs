@@ -63,7 +63,7 @@ impl Daemon {
 
     /// Called by the watcher debounce task with a vault-relative path.
     /// `deleted` = file removed from disk.
-    pub async fn on_path_changed(&self, rel: &RelPath, deleted: bool) {
+    pub async fn on_path_changed(&self, rel: &RelPath, deleted: bool, created: bool) {
         let path_str = rel.as_str().to_string();
         {
             let mut inflight = self.in_flight.lock().unwrap();
@@ -74,7 +74,7 @@ impl Daemon {
         let result = if deleted {
             self.handle_local_delete(rel).await
         } else {
-            self.maybe_commit(rel).await
+            self.maybe_commit(rel, created).await
         };
         if let Err(e) = result {
             tracing::warn!(path = %path_str, "sync failed: {e:#}");
@@ -335,25 +335,105 @@ pub fn set_writable(path: &Path, writable: bool) -> Result<()> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    unsafe {
-        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
-        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-        const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
-        let current = windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(wide.as_ptr());
-        if current == INVALID_FILE_ATTRIBUTES {
-            return Ok(()); // missing file etc.
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    let current =
+        unsafe { windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(wide.as_ptr()) };
+    if current == INVALID_FILE_ATTRIBUTES {
+        let error = std::io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(2 | 3)) {
+            return Ok(()); // missing file/directory is normal during lock events
         }
-        let new = if writable {
-            (current & !FILE_ATTRIBUTE_READONLY) | FILE_ATTRIBUTE_NORMAL
+        return Err(error)
+            .with_context(|| format!("reading file attributes for {}", path.display()));
+    }
+    let new = if writable {
+        let attrs = current & !FILE_ATTRIBUTE_READONLY;
+        if attrs == 0 {
+            FILE_ATTRIBUTE_NORMAL
         } else {
-            current | FILE_ATTRIBUTE_READONLY
-        };
-        windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide.as_ptr(), new);
+            attrs
+        }
+    } else {
+        current | FILE_ATTRIBUTE_READONLY
+    };
+    let ok =
+        unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide.as_ptr(), new) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("setting file attributes for {}", path.display()));
     }
     Ok(())
+}
+
+/// Atomically replace a destination with a fully assembled sibling temp file.
+/// Windows `std::fs::rename` does not replace an existing destination, unlike
+/// Unix rename, so use MoveFileExW(REPLACE_EXISTING) there.
+pub(crate) fn replace_file(source: &Path, destination: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let source_wide: Vec<u16> = source
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let destination_wide: Vec<u16> = destination
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+                source_wide.as_ptr(),
+                destination_wide.as_ptr(),
+                windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "replacing {} with {}",
+                    destination.display(),
+                    source.display()
+                )
+            });
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(source, destination).with_context(|| {
+            format!(
+                "replacing {} with {}",
+                destination.display(),
+                source.display()
+            )
+        })
+    }
 }
 
 #[cfg(windows)]
 pub(crate) fn enforce_readonly(path: &Path, readonly: bool) -> Result<()> {
     set_writable(path, !readonly)
+}
+
+#[cfg(test)]
+mod file_operation_tests {
+    use super::replace_file;
+
+    #[test]
+    fn replace_file_replaces_existing_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("model.step");
+        let replacement = temp.path().join(".model.step.pdm-tmp");
+        std::fs::write(&destination, b"old version").unwrap();
+        std::fs::write(&replacement, b"new version").unwrap();
+
+        replace_file(&replacement, &destination).unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new version");
+        assert!(!replacement.exists());
+    }
 }

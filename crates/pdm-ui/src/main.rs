@@ -60,6 +60,71 @@ fn matches_filter(path: &str, filter_lower: &str) -> bool {
     filter_lower.is_empty() || path.to_lowercase().contains(filter_lower)
 }
 
+fn file_folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+fn shift_selection_range(visible: &[String], anchor: &str, target: &str) -> Option<Vec<String>> {
+    let anchor_index = visible.iter().position(|path| path == anchor)?;
+    let target_index = visible.iter().position(|path| path == target)?;
+    let (start, end) = if anchor_index <= target_index {
+        (anchor_index, target_index)
+    } else {
+        (target_index, anchor_index)
+    };
+    Some(visible[start..=end].to_vec())
+}
+
+fn grouped_file_rows(
+    statuses: &[FileStatusDto],
+    filter_lower: &str,
+    expanded: &std::collections::HashSet<String>,
+    selected_paths: &[String],
+) -> Vec<FileRow> {
+    let mut groups: std::collections::BTreeMap<&str, Vec<&FileStatusDto>> =
+        std::collections::BTreeMap::new();
+    for status in statuses {
+        if matches_filter(&status.path, filter_lower) {
+            groups
+                .entry(file_folder(&status.path))
+                .or_default()
+                .push(status);
+        }
+    }
+
+    let mut rows = Vec::new();
+    for (folder, files) in groups {
+        let folder_key = folder.to_string();
+        let is_expanded = !filter_lower.is_empty() || expanded.contains(&folder_key);
+        rows.push(FileRow {
+            icon: (if is_expanded { "▾" } else { "▸" }).into(),
+            version: format!("{} files", files.len()).into(),
+            lock: "".into(),
+            path: if folder.is_empty() {
+                "Vault root"
+            } else {
+                folder
+            }
+            .into(),
+            folder: folder_key.clone().into(),
+            is_folder: true,
+            is_selected: false,
+        });
+        if is_expanded {
+            rows.extend(files.into_iter().map(|status| FileRow {
+                icon: status_icon(status.sync_state).into(),
+                version: status.version.to_string().into(),
+                lock: lock_label(status.is_locked_by_me, status.locked_by_user.as_deref()).into(),
+                path: status.path.clone().into(),
+                folder: folder_key.clone().into(),
+                is_folder: false,
+                is_selected: selected_paths.iter().any(|path| path == &status.path),
+            }));
+        }
+    }
+    rows
+}
+
 // ---------- app ----------
 
 struct PdmApp {
@@ -70,12 +135,14 @@ struct PdmApp {
     show_wizard: bool,
     cfg: ClientCfg,
     statuses: Vec<FileStatusDto>,
+    expanded_folders: std::collections::HashSet<String>,
     daemon: Option<DaemonStatusDto>,
     show_history_for: Option<String>,
     versions: Vec<VersionEntryDto>,
     status_msg: String,
     filter: String,
-    selected: Option<String>,
+    selected: Vec<String>,
+    selection_anchor: Option<String>,
     wiz_server: String,
     wiz_token: String,
     wiz_pass: String,
@@ -138,12 +205,14 @@ impl PdmApp {
             show_wizard: !configured,
             cfg,
             statuses: vec![],
+            expanded_folders: std::collections::HashSet::from([String::new()]),
             daemon: None,
             show_history_for: None,
             versions: vec![],
             status_msg: String::new(),
             filter: String::new(),
-            selected: None,
+            selected: Vec::new(),
+            selection_anchor: None,
             wiz_server,
             wiz_token,
             wiz_pass: String::new(),
@@ -284,7 +353,7 @@ impl PdmApp {
     }
 
     fn selected_paths(&self) -> Vec<String> {
-        self.selected.iter().cloned().collect()
+        self.selected.clone()
     }
 
     /// Pull two-way wizard/filter inputs from the Slint model into Rust state.
@@ -331,7 +400,8 @@ impl PdmApp {
         self.ui.set_status_msg(self.status_msg.clone().into());
         self.ui.set_filter_text(self.filter.clone().into());
         self.ui
-            .set_selected_path(self.selected.clone().unwrap_or_default().into());
+            .set_selected_path(self.selected.first().cloned().unwrap_or_default().into());
+        self.ui.set_selected_count(self.selected.len() as i32);
         // two-way wizard fields: pull_inputs() ran first this poll, so
         // pushing back is a no-op unless state changed (e.g. authed token)
         self.ui.set_wiz_server(self.wiz_server.clone().into());
@@ -344,17 +414,12 @@ impl PdmApp {
 
         // file rows (filter applied)
         let filter = self.filter.to_lowercase();
-        let rows: Vec<FileRow> = self
-            .statuses
-            .iter()
-            .filter(|s| matches_filter(&s.path, &filter))
-            .map(|s| FileRow {
-                icon: status_icon(s.sync_state).into(),
-                version: s.version.to_string().into(),
-                lock: lock_label(s.is_locked_by_me, s.locked_by_user.as_deref()).into(),
-                path: s.path.clone().into(),
-            })
-            .collect();
+        let rows = grouped_file_rows(
+            &self.statuses,
+            &filter,
+            &self.expanded_folders,
+            &self.selected,
+        );
         self.ui.set_files(ModelRc::new(VecModel::from(rows)));
 
         // wizard
@@ -449,7 +514,7 @@ impl PdmApp {
     }
 
     fn do_history(&mut self) {
-        if let Some(p) = self.selected.clone() {
+        if let Some(p) = self.selected.first().cloned() {
             self.show_history_for = Some(p.clone());
             self.versions.clear();
             self.ipc.call(Request::GetVersionHistory { path: p });
@@ -472,8 +537,36 @@ impl PdmApp {
         self.dirty = true;
     }
 
-    fn row_clicked(&mut self, path: SharedString) {
-        self.selected = Some(path.to_string());
+    fn row_clicked(&mut self, path: SharedString, shift: bool) {
+        let path = path.to_string();
+        let filter = self.filter.to_lowercase();
+        let visible: Vec<_> = self
+            .statuses
+            .iter()
+            .filter(|status| matches_filter(&status.path, &filter))
+            .map(|status| status.path.clone())
+            .collect();
+        let range = if shift {
+            self.selection_anchor
+                .as_deref()
+                .and_then(|anchor| shift_selection_range(&visible, anchor, &path))
+        } else {
+            None
+        };
+        if let Some(range) = range {
+            self.selected = range;
+        } else {
+            self.selected = vec![path.clone()];
+            self.selection_anchor = Some(path);
+        }
+        self.dirty = true;
+    }
+
+    fn row_folder_toggle(&mut self, folder: SharedString) {
+        let folder = folder.to_string();
+        if !self.expanded_folders.insert(folder.clone()) {
+            self.expanded_folders.remove(&folder);
+        }
         self.dirty = true;
     }
 
@@ -493,7 +586,8 @@ impl PdmApp {
 
     fn row_history(&mut self, path: SharedString) {
         let p = path.to_string();
-        self.selected = Some(p.clone());
+        self.selected = vec![p.clone()];
+        self.selection_anchor = Some(p.clone());
         self.show_history_for = Some(p.clone());
         self.versions.clear();
         self.ipc.call(Request::GetVersionHistory { path: p });
@@ -654,10 +748,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     wire!(on_do_reset, do_reset);
     wire!(on_do_restore, do_restore, i32);
     wire!(on_do_close_history, do_close_history);
-    wire!(on_row_clicked, row_clicked, SharedString);
+    {
+        let app = app.clone();
+        ui.on_row_clicked(move |path: SharedString, shift: bool| {
+            app.borrow_mut().row_clicked(path, shift);
+        });
+    }
     wire!(on_row_lock, row_lock, SharedString);
     wire!(on_row_unlock, row_unlock, SharedString);
     wire!(on_row_history, row_history, SharedString);
+    wire!(on_row_folder_toggle, row_folder_toggle, SharedString);
     wire!(on_do_setup, do_setup);
     wire!(on_wiz_close, wiz_close);
     wire!(on_wiz_browse, wiz_browse);
@@ -775,5 +875,69 @@ mod tests {
         assert!(matches_filter("Parts/Bracket.sldprt", "bracket"));
         assert!(matches_filter("Parts/Bracket.sldprt", "parts/"));
         assert!(!matches_filter("Parts/Bracket.sldprt", "assembly"));
+    }
+
+    #[test]
+    fn grouped_rows_collapse_per_folder_and_filter_expands_matches() {
+        let statuses = vec![
+            FileStatusDto {
+                path: "Parts/Bracket.sldprt".into(),
+                sync_state: SyncState::Synced,
+                version: 4,
+                locked_by_user: None,
+                locked_by_device: None,
+                lock_expires_at: None,
+                is_locked_by_me: false,
+                last_error: None,
+            },
+            FileStatusDto {
+                path: "Parts/Plate.sldprt".into(),
+                sync_state: SyncState::Synced,
+                version: 2,
+                locked_by_user: None,
+                locked_by_device: None,
+                lock_expires_at: None,
+                is_locked_by_me: false,
+                last_error: None,
+            },
+            FileStatusDto {
+                path: "readme.txt".into(),
+                sync_state: SyncState::Synced,
+                version: 1,
+                locked_by_user: None,
+                locked_by_device: None,
+                lock_expires_at: None,
+                is_locked_by_me: false,
+                last_error: None,
+            },
+        ];
+        let expanded = std::collections::HashSet::from([String::new()]);
+        let selected = vec!["Parts/Plate.sldprt".to_string()];
+        let collapsed_rows = grouped_file_rows(&statuses, "", &expanded, &selected);
+        assert_eq!(collapsed_rows.len(), 3);
+        assert!(collapsed_rows.iter().filter(|row| row.is_folder).count() == 2);
+
+        let filtered_rows = grouped_file_rows(&statuses, "bracket", &expanded, &selected);
+        assert_eq!(filtered_rows.len(), 2);
+        assert!(filtered_rows[0].is_folder);
+        assert_eq!(filtered_rows[1].path, "Parts/Bracket.sldprt");
+    }
+
+    #[test]
+    fn shift_selects_inclusive_range_in_either_direction() {
+        let paths = vec![
+            "a.txt".to_string(),
+            "b.txt".to_string(),
+            "c.txt".to_string(),
+        ];
+        assert_eq!(
+            shift_selection_range(&paths, "a.txt", "c.txt"),
+            Some(paths.clone())
+        );
+        assert_eq!(
+            shift_selection_range(&paths, "c.txt", "a.txt"),
+            Some(paths[0..=2].to_vec())
+        );
+        assert_eq!(shift_selection_range(&paths, "missing", "a.txt"), None);
     }
 }

@@ -3,6 +3,14 @@
 
 use super::*;
 
+fn can_release_after_commit(commit_if_dirty: bool, commit_result: Result<()>) -> Result<()> {
+    if commit_if_dirty {
+        commit_result.map_err(|e| anyhow::anyhow!("commit failed; lock retained: {e:#}"))
+    } else {
+        Ok(())
+    }
+}
+
 impl Daemon {
     pub(crate) async fn refresh_lock_state(&self, rel: &RelPath) -> Result<()> {
         let locks = self
@@ -62,10 +70,11 @@ impl Daemon {
                         .cfg
                         .vault_path
                         .join(r.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                    if granted {
-                        let _ = set_writable(&fs, true);
-                    } else {
-                        let _ = set_writable(&fs, false);
+                    let permission_error = set_writable(&fs, granted)
+                        .err()
+                        .map(|e| format!("could not update file permissions: {e}"));
+                    if permission_error.is_some() {
+                        tracing::warn!(path = %r.path, "{}", permission_error.as_deref().unwrap_or_default());
                     }
                     // ensure local_files row exists for status reporting
                     if self.state.get_file(&r.path).ok().flatten().is_none() {
@@ -79,6 +88,15 @@ impl Daemon {
                             ..Default::default()
                         });
                     }
+                    let local_status = if granted && permission_error.is_some() {
+                        LockStatus::Error
+                    } else {
+                        match r.status.as_str() {
+                            "granted" => LockStatus::Granted,
+                            "conflict" => LockStatus::Conflict,
+                            _ => LockStatus::Error,
+                        }
+                    };
                     self.state
                         .set_lock_state(
                             &r.path,
@@ -90,14 +108,10 @@ impl Daemon {
                         .ok();
                     results.push(LockResultDto {
                         path: r.path,
-                        status: match r.status.as_str() {
-                            "granted" => LockStatus::Granted,
-                            "conflict" => LockStatus::Conflict,
-                            _ => LockStatus::Error,
-                        },
+                        status: local_status,
                         locked_by: r.locked_by,
                         expires_at: r.expires_at,
-                        message: r.message,
+                        message: permission_error.or(r.message),
                     });
                 }
                 LockBatchResult { results }
@@ -118,45 +132,101 @@ impl Daemon {
     }
 
     pub async fn unlock_files(&self, paths: &[String], commit_if_dirty: bool) -> UnlockBatchResult {
-        // commit dirty files first
-        if commit_if_dirty {
-            for p in paths {
-                if let Ok(rel) = RelPath::new(p) {
-                    let _ = self.commit_file(&rel).await;
+        // Commit before releasing the lease. If commit fails, keep that file
+        // locked so its edits are not silently left only on this device.
+        let mut commit_errors = std::collections::HashMap::new();
+        let mut releasable = Vec::new();
+        for p in paths {
+            let commit_result = if commit_if_dirty {
+                match RelPath::new(p) {
+                    Ok(rel) => self.commit_file(&rel).await,
+                    Err(e) => Err(e.into()),
                 }
+            } else {
+                Ok(())
+            };
+            if let Err(e) = can_release_after_commit(commit_if_dirty, commit_result) {
+                commit_errors.insert(p.clone(), e.to_string());
+                continue;
             }
+            releasable.push(p.clone());
         }
-        match self.client.locks_release(paths).await {
+        if releasable.is_empty() {
+            return UnlockBatchResult {
+                results: paths
+                    .iter()
+                    .map(|p| {
+                        let file = self.state.get_file(p).ok().flatten();
+                        LockResultDto {
+                            path: p.clone(),
+                            status: LockStatus::Error,
+                            locked_by: Some(self.cfg.username.clone()),
+                            expires_at: file.as_ref().and_then(|f| f.lock_expires_at),
+                            message: Some(
+                                commit_errors
+                                    .get(p)
+                                    .cloned()
+                                    .unwrap_or_else(|| "lock retained".into()),
+                            ),
+                        }
+                    })
+                    .collect(),
+            };
+        }
+        let mut local_errors = commit_errors;
+        match self.client.locks_release(&releasable).await {
             Ok(resp) => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(paths.len());
                 for r in resp.results {
                     let released = r.status == "released";
                     if released {
                         // clear local lock bookkeeping so status/UI updates
-                        let _ = self.state.set_lock_state(&r.path, None, None, None, false);
+                        if let Err(e) = self.state.set_lock_state(&r.path, None, None, None, false)
+                        {
+                            tracing::warn!(path = %r.path, "failed to clear local lock state: {e}");
+                        }
                         // restore write access — we owned the lock
                         let fs = self
                             .cfg
                             .vault_path
                             .join(r.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                        let _ = set_writable(&fs, true);
+                        if let Err(e) = set_writable(&fs, true) {
+                            tracing::warn!(path = %r.path, "failed to make unlocked file writable: {e}");
+                            local_errors.insert(
+                                r.path.clone(),
+                                format!("lock released, but file permissions could not be restored: {e}"),
+                            );
+                        }
                     }
+                    let status = if released && !local_errors.contains_key(&r.path) {
+                        LockStatus::Released
+                    } else {
+                        LockStatus::Error
+                    };
+                    let message = local_errors.remove(&r.path).or(r.message);
                     out.push(LockResultDto {
                         path: r.path,
-                        status: if released {
-                            LockStatus::Released
-                        } else {
-                            LockStatus::Error
-                        },
+                        status,
                         locked_by: None,
                         expires_at: None,
-                        message: r.message,
+                        message,
                     });
                 }
+                out.extend(
+                    local_errors
+                        .into_iter()
+                        .map(|(path, message)| LockResultDto {
+                            path,
+                            status: LockStatus::Error,
+                            locked_by: Some(self.cfg.username.clone()),
+                            expires_at: None,
+                            message: Some(message),
+                        }),
+                );
                 UnlockBatchResult { results: out }
             }
-            Err(e) => UnlockBatchResult {
-                results: paths
+            Err(e) => {
+                let mut results: Vec<_> = releasable
                     .iter()
                     .map(|p| LockResultDto {
                         path: p.clone(),
@@ -165,8 +235,20 @@ impl Daemon {
                         expires_at: None,
                         message: Some(e.to_string()),
                     })
-                    .collect(),
-            },
+                    .collect();
+                results.extend(
+                    local_errors
+                        .into_iter()
+                        .map(|(path, message)| LockResultDto {
+                            path,
+                            status: LockStatus::Error,
+                            locked_by: Some(self.cfg.username.clone()),
+                            expires_at: None,
+                            message: Some(message),
+                        }),
+                );
+                UnlockBatchResult { results }
+            }
         }
     }
 
@@ -195,5 +277,23 @@ impl Daemon {
             .locks_heartbeat(&mine, &self.cfg.device_id, self.cfg.lock_ttl_secs)
             .await
             .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_release_after_commit;
+
+    #[test]
+    fn unlock_keeps_lock_when_requested_commit_fails() {
+        let result = can_release_after_commit(true, Err(anyhow::anyhow!("upload failed")));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("commit failed; lock retained"));
+        assert!(error.contains("upload failed"));
+    }
+
+    #[test]
+    fn explicit_unlock_without_commit_can_release() {
+        assert!(can_release_after_commit(false, Err(anyhow::anyhow!("ignored"))).is_ok());
     }
 }

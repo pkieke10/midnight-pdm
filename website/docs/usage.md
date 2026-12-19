@@ -30,17 +30,20 @@ description: Daily workflow, file states, locking, CLI & GUI reference
   heartbeats — crashed workstations never wedge files.
 - Locking makes *your* copy writable; a conflicting lock makes it read-only
   (`chmod a-w` / `FILE_ATTRIBUTE_READONLY`).
-- `auto_lock_extensions` in `client.toml` auto-checks-out files on edit
-  (e.g. `.sldprt`, `.sldasm`).
+- `auto_lock_extensions` in `client.toml` auto-checks-out newly created files
+  with matching extensions (e.g. `.sldprt`, `.sldasm`). Existing files are
+  not auto-locked on edit or unlock; use Lock when you want to check one out.
 
 ## Desktop app (`pdm-ui`, Slint)
 
 - **Header:** daemon status, vault path, pending offline actions, and
   **Sync Now / Check for Updates / Setup** buttons.
-- **File table:** state icon, version, lock owner, path. Click a row to
-  select; per-row **lock / unlock / hist** buttons act on that file.
-- **Bottom bar:** Lock selected, Unlock & Sync, History, **Refresh**,
-  **Reset & Pull**.
+- **File table:** files are grouped into collapsible folders. Click a file to
+  select it; Shift-click another file to select the inclusive range between
+  them. Per-row **lock / unlock / hist** buttons still act on one file.
+- **Bottom bar:** Lock selected and Unlock & Sync act on every selected file;
+  History is enabled for one selected file. **Refresh** and **Reset & Pull**
+  are also available.
 - **Refresh** reconciles disk vs. tracked state — propagates deletes made
   while the daemon was down and commits untracked files.
 - **Reset & Pull** deletes all local vault files and re-downloads the full

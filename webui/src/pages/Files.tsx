@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api, fetchBlob, fetchText, type FileEntry, type VersionEntry } from '../lib/api'
@@ -80,6 +80,7 @@ export default function FilesPage() {
   const [search, setSearch] = useState('')
   const [sortKey, setSortKey] = useState<SortKey>('rel_path')
   const [sortDir, setSortDir] = useState<1 | -1>(1)
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set(['']))
 
   const [previewFile, setPreviewFile] = useState<FileEntry | null>(null)
   const [previewText, setPreviewText] = useState<string | null>(null)
@@ -108,6 +109,7 @@ export default function FilesPage() {
     setPreviewText(null)
     setPreviewError(null)
     setHistoryFile(null)
+    setExpandedFolders(new Set(['']))
   }, [effectiveVault])
 
   // Press "/" outside a field to jump to path search.
@@ -169,6 +171,27 @@ export default function FilesPage() {
   }, [filesQuery.data, search, sortKey, sortDir])
 
   const totalFiles = (filesQuery.data ?? []).length
+
+  const groups = useMemo(() => {
+    const grouped = new Map<string, FileEntry[]>()
+    for (const file of rows) {
+      const slash = file.rel_path.lastIndexOf('/')
+      const folder = slash < 0 ? '' : file.rel_path.slice(0, slash)
+      const entries = grouped.get(folder) ?? []
+      entries.push(file)
+      grouped.set(folder, entries)
+    }
+    return [...grouped.entries()].sort(([a], [b]) => a.localeCompare(b))
+  }, [rows])
+
+  const toggleFolder = (folder: string) => {
+    setExpandedFolders((current) => {
+      const next = new Set(current)
+      if (next.has(folder)) next.delete(folder)
+      else next.add(folder)
+      return next
+    })
+  }
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) setSortDir((d) => (d === 1 ? -1 : 1))
@@ -380,7 +403,7 @@ export default function FilesPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {rows.length === 0 && (
+              {groups.length === 0 && (
                 <TableRow className="hover:bg-transparent">
                   <TableCell colSpan={5} className="px-6 py-14 text-center">
                     <div className="mx-auto mb-3 grid h-10 w-10 place-items-center rounded-lg border border-border bg-surface text-muted-foreground">
@@ -402,20 +425,38 @@ export default function FilesPage() {
                   </TableCell>
                 </TableRow>
               )}
-              {rows.map((f) => {
-                const { dir, name } = splitPath(f.rel_path)
+              {groups.map(([folder, files]) => {
+                const expanded = Boolean(search.trim()) || expandedFolders.has(folder)
                 return (
+                  <Fragment key={folder || '__vault_root__'}>
+                    <TableRow className="bg-surface/45 hover:bg-surface/70">
+                      <TableCell colSpan={5} className="py-1.5">
+                        <button
+                          type="button"
+                          aria-expanded={expanded}
+                          onClick={() => toggleFolder(folder)}
+                          className="flex min-h-8 w-full items-center gap-2 rounded-sm px-1 text-left text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70"
+                        >
+                          <span aria-hidden="true" className="w-4 shrink-0 text-center text-muted-foreground">
+                            {expanded ? '▾' : '▸'}
+                          </span>
+                          <Icon name="files" className="h-4 w-4 shrink-0 text-muted-foreground" />
+                          <span className="min-w-0 flex-1 truncate">{folder || 'Vault root'}</span>
+                          <span className="shrink-0 font-mono text-[11px] font-normal tabular-nums text-muted-foreground">
+                            {files.length} {files.length === 1 ? 'file' : 'files'}
+                          </span>
+                        </button>
+                      </TableCell>
+                    </TableRow>
+                    {expanded && files.map((f) => {
+                      const { name } = splitPath(f.rel_path)
+                      return (
                   <TableRow key={f.rel_path}>
                     <TableCell className="max-w-0">
                       <div className="min-w-0">
                         <div className="truncate text-[13px] font-medium text-foreground" title={f.rel_path}>
                           {name}
                         </div>
-                        {dir && (
-                          <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={f.rel_path}>
-                            {dir}
-                          </div>
-                        )}
                       </div>
                     </TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">v{f.latest_version}</TableCell>
@@ -479,6 +520,9 @@ export default function FilesPage() {
                       </div>
                     </TableCell>
                   </TableRow>
+                      )
+                    })}
+                  </Fragment>
                 )
               })}
             </TableBody>

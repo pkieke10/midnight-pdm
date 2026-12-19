@@ -167,6 +167,7 @@ pub async fn update_latest(
         "url": body.get("html_url").cloned().unwrap_or_default(),
         "published_at": body.get("published_at").cloned().unwrap_or_default(),
         "assets": body.get("assets").cloned().unwrap_or_default(),
+        "current_version": env!("CARGO_PKG_VERSION"),
     });
     *state
         .update_cache

@@ -84,7 +84,7 @@ function Sidebar({
   return (
     <div className="flex h-full w-full flex-col bg-card">
       <div className="flex h-16 shrink-0 items-center gap-3 px-4">
-        <img src="/ui/logo.png" alt="" className="h-9 w-9 rounded-lg border border-input/60" />
+        <img src="/ui/logo.svg" alt="" className="h-9 w-9 rounded-lg border border-input/60" />
         <div className="min-w-0">
           <div className="truncate text-sm font-semibold leading-tight tracking-tight">Midnight PDM</div>
           <div className="mt-0.5 truncate text-[11px] text-muted-foreground">Server console</div>

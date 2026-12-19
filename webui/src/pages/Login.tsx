@@ -69,7 +69,7 @@ export default function LoginPage() {
         <section className="hidden lg:block">
           <div className="mb-7 flex items-center gap-3">
             <img
-              src="/ui/logo.png"
+              src="/ui/logo.svg"
               alt=""
               className="h-12 w-12 rounded-xl border border-input/60 shadow-panel"
             />
@@ -103,7 +103,7 @@ export default function LoginPage() {
 
         <section className="mx-auto w-full max-w-md">
           <div className="mb-6 flex items-center gap-3 lg:hidden">
-            <img src="/ui/logo.png" alt="" className="h-10 w-10 rounded-lg border border-input/60" />
+            <img src="/ui/logo.svg" alt="" className="h-10 w-10 rounded-lg border border-input/60" />
             <div>
               <div className="text-sm font-semibold tracking-tight">Midnight PDM</div>
               <div className="text-xs text-muted-foreground">Server console</div>

@@ -135,7 +135,7 @@ async fn main() -> Result<()> {
                             let sem = scan_sem.clone();
                             tokio::spawn(async move {
                                 let _permit = sem.acquire().await;
-                                d.on_path_changed(&rel2, false).await
+                                d.on_path_changed(&rel2, false, false).await
                             });
                         }
                     }
@@ -157,12 +157,36 @@ async fn main() -> Result<()> {
                         watcher::VaultEvent::Changed(rel) => {
                             let d = d.clone();
                             let rel2 = rel.clone();
-                            tokio::spawn(async move { d.on_path_changed(&rel2, false).await });
+                            tokio::spawn(async move {
+                                if d.fs_path(&rel2).is_dir() {
+                                    d.on_directory_changed(&rel2, false).await;
+                                } else {
+                                    d.on_path_changed(&rel2, false, false).await;
+                                }
+                            });
+                        }
+                        watcher::VaultEvent::Created(rel) => {
+                            let d = d.clone();
+                            tokio::spawn(async move {
+                                if d.fs_path(&rel).is_dir() {
+                                    d.on_directory_changed(&rel, true).await;
+                                } else {
+                                    d.on_path_changed(&rel, false, true).await;
+                                }
+                            });
                         }
                         watcher::VaultEvent::Deleted(rel) => {
                             let d = d.clone();
                             let rel2 = rel.clone();
-                            tokio::spawn(async move { d.on_path_changed(&rel2, true).await });
+                            tokio::spawn(async move {
+                                // The directory may already be gone, so its
+                                // type can no longer be queried from disk.
+                                // Reconcile both tracked children and a file
+                                // at the event path; each operation is a no-op
+                                // when the path has the other type.
+                                d.on_directory_deleted(&rel2).await;
+                                d.on_path_changed(&rel2, true, false).await;
+                            });
                         }
                     }
                 }
@@ -185,6 +209,39 @@ async fn main() -> Result<()> {
                     }
                     if let Err(e) = d.process_pending().await {
                         tracing::debug!("pending retry failed: {e:#}");
+                    }
+                }
+            });
+        }
+
+        // Watchers may miss events under load or for atomic directory moves
+        // (common with Windows applications). Reconcile disk contents on a
+        // slower cadence as a backstop for new, changed, and deleted files.
+        {
+            let d = daemon.clone();
+            tokio::spawn(async move {
+                let period = std::time::Duration::from_secs(60);
+                let mut ticker =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                loop {
+                    ticker.tick().await;
+                    match d.reconcile_vault().await {
+                        Ok(summary) if !summary.errors.is_empty() => {
+                            tracing::warn!(
+                                errors = summary.errors.len(),
+                                first_error = %summary.errors[0],
+                                "periodic vault reconciliation had errors"
+                            );
+                        }
+                        Ok(summary) if summary.committed > 0 || summary.downloaded > 0 => {
+                            tracing::info!(
+                                committed = summary.committed,
+                                downloaded = summary.downloaded,
+                                "periodic vault reconciliation completed"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("periodic vault reconciliation failed: {e:#}"),
                     }
                 }
             });

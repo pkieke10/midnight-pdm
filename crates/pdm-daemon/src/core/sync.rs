@@ -3,6 +3,43 @@
 
 use super::*;
 
+fn discover_files(
+    root: &Path,
+    scan_root: &Path,
+    ignore: &pdm_core::ignore::IgnoreMatcher,
+) -> Vec<RelPath> {
+    if !scan_root.is_dir() {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![scan_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                tracing::warn!(path = %dir.display(), "cannot scan directory: {e}");
+                continue;
+            }
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(rel) = RelPath::from_fs_path(root, &p) {
+                if !ignore.is_ignored(rel.as_str()) {
+                    out.push(rel);
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Daemon {
     // ---------- download / apply remote ----------
 
@@ -141,7 +178,7 @@ impl Daemon {
         if fs.exists() {
             set_writable(&fs, true)?;
         }
-        std::fs::rename(&tmp, &fs)?;
+        replace_file(&tmp, &fs)?;
 
         // update mtime/hash bookkeeping
         let mtime_ns = std::fs::metadata(&fs)
@@ -203,18 +240,21 @@ impl Daemon {
 
     /// Commit all dirty local files; returns summary.
     pub async fn sync_now(&self, paths: Option<Vec<String>>) -> SyncSummaryDto {
+        // A manual Sync Now is also a disk reconciliation. Filesystem
+        // notifications (especially Windows rename/replace saves) can be
+        // coalesced or missed, so don't rely only on LOCAL_MODIFIED rows.
+        if paths.is_none() {
+            return match self.reconcile_vault().await {
+                Ok(summary) => summary,
+                Err(e) => SyncSummaryDto {
+                    errors: vec![e.to_string()],
+                    ..Default::default()
+                },
+            };
+        }
+
         let mut summary = SyncSummaryDto::default();
-        let targets: Vec<String> = match paths {
-            Some(ps) => ps,
-            None => self
-                .state
-                .list_files()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|f| f.sync_state == "LOCAL_MODIFIED" || f.sync_state == "ERROR")
-                .map(|f| f.rel_path)
-                .collect(),
-        };
+        let targets = paths.unwrap_or_default();
         for p in targets {
             match RelPath::new(&p) {
                 Ok(rel) => match self.commit_file(&rel).await {
@@ -236,37 +276,59 @@ impl Daemon {
         summary
     }
 
-    /// Regular files currently on disk under the vault (ignore rules applied).
-    fn vault_files_on_disk(&self) -> Vec<RelPath> {
+    /// Regular files currently on disk under `scan_root`, represented relative
+    /// to the vault root (ignore rules applied).
+    fn files_on_disk_under(&self, scan_root: &Path) -> Vec<RelPath> {
         let ignore =
             match pdm_core::ignore::IgnoreMatcher::new(self.cfg.effective_ignore_patterns()) {
                 Ok(i) => i,
-                Err(_) => return vec![],
+                Err(e) => {
+                    tracing::error!("invalid ignore patterns; cannot scan vault: {e}");
+                    return vec![];
+                }
             };
-        let root = self.vault_path().to_path_buf();
-        let mut out = Vec::new();
-        let mut stack = vec![root.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+        discover_files(self.vault_path(), scan_root, &ignore)
+    }
+
+    /// Process all files below a newly-created/moved-in directory. Some
+    /// Windows file operations notify only for the directory entry, not each
+    /// contained file, so treating the directory event as a no-op loses them.
+    pub async fn on_directory_changed(&self, rel_dir: &RelPath, created: bool) {
+        let dir = self.fs_path(rel_dir);
+        for rel in self.files_on_disk_under(&dir) {
+            self.on_path_changed(&rel, false, created).await;
+        }
+    }
+
+    /// Propagate tracked-file removals when a whole directory disappears or
+    /// is moved out of the vault. Directory notifications do not necessarily
+    /// include individual child-file removal events on Windows.
+    pub async fn on_directory_deleted(&self, rel_dir: &RelPath) {
+        let prefix = format!("{}/", rel_dir.as_str().trim_end_matches('/'));
+        let tracked = self.state.list_files().unwrap_or_default();
+        for file in tracked {
+            if !file.rel_path.starts_with(&prefix) {
                 continue;
+            }
+            let rel = match RelPath::new(&file.rel_path) {
+                Ok(rel) => rel,
+                Err(e) => {
+                    tracing::warn!(path = %file.rel_path, "invalid tracked path while handling removed directory: {e}");
+                    continue;
+                }
             };
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                    continue;
-                }
-                if !p.is_file() {
-                    continue;
-                }
-                if let Some(rel) = RelPath::from_fs_path(&root, &p) {
-                    if !ignore.is_ignored(rel.as_str()) {
-                        out.push(rel);
-                    }
-                }
+            if self.fs_path(&rel).exists() {
+                continue;
+            }
+            if let Err(e) = self.handle_local_delete(&rel).await {
+                tracing::warn!(path = %rel, "failed to sync deletion from removed directory: {e:#}");
             }
         }
-        out
+    }
+
+    /// Regular files currently on disk under the vault (ignore rules applied).
+    fn vault_files_on_disk(&self) -> Vec<RelPath> {
+        self.files_on_disk_under(self.vault_path())
     }
 
     /// Reconcile disk vs tracked state: propagate deletes the watcher missed
@@ -286,8 +348,21 @@ impl Daemon {
             }
         }
         for rel in self.vault_files_on_disk() {
-            // on_path_changed logs its own errors; nothing to collect here
-            self.on_path_changed(&rel, false).await;
+            let previous = self.state.get_file(rel.as_str())?;
+            self.on_path_changed(&rel, false, false).await;
+            if let Some(current) = self.state.get_file(rel.as_str())? {
+                if current.sync_state == "ERROR" {
+                    summary.errors.push(format!(
+                        "{}: {}",
+                        rel,
+                        current.last_error.as_deref().unwrap_or("sync failed")
+                    ));
+                } else if current.synced_version
+                    > previous.as_ref().map_or(0, |file| file.synced_version)
+                {
+                    summary.committed += 1;
+                }
+            }
         }
         if let Err(e) = self.process_pending().await {
             summary.errors.push(format!("pending: {e}"));
@@ -396,5 +471,37 @@ impl Daemon {
             }
         }
         Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::discover_files;
+    use pdm_core::ignore::IgnoreMatcher;
+
+    #[test]
+    fn discovering_new_directory_finds_nested_files_and_honors_ignores() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let added = root.join("test folder");
+        std::fs::create_dir_all(added.join("nested")).unwrap();
+        std::fs::write(added.join("fresh.txt"), b"fresh").unwrap();
+        std::fs::write(added.join("nested/also-fresh.txt"), b"fresh").unwrap();
+        std::fs::write(added.join("ignored.tmp"), b"temporary").unwrap();
+        let ignore = IgnoreMatcher::with_defaults();
+
+        let mut files: Vec<_> = discover_files(&root, &added, &ignore)
+            .into_iter()
+            .map(|path| path.as_str().to_string())
+            .collect();
+        files.sort();
+
+        assert_eq!(
+            files,
+            vec![
+                "test folder/fresh.txt".to_string(),
+                "test folder/nested/also-fresh.txt".to_string()
+            ]
+        );
     }
 }

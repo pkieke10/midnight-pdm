@@ -3,8 +3,12 @@
 
 use super::*;
 
+fn should_auto_lock_new_file(created_event: bool, already_tracked: bool) -> bool {
+    created_event && !already_tracked
+}
+
 impl Daemon {
-    pub(crate) async fn maybe_commit(&self, rel: &RelPath) -> Result<()> {
+    pub(crate) async fn maybe_commit(&self, rel: &RelPath, created_event: bool) -> Result<()> {
         let fs = self.fs_path(rel);
         if !fs.is_file() {
             return Ok(());
@@ -30,11 +34,6 @@ impl Daemon {
             }
         }
 
-        // auto-lock on edit for configured extensions
-        if self.should_auto_lock(rel) {
-            let _ = self.lock_files(&[rel.as_str().to_string()], None).await;
-        }
-
         // If file unchanged since last commit (same size+mtime), skip.
         if let Some(f) = &existing {
             if f.local_mtime_ns == Some(mtime_ns)
@@ -51,6 +50,17 @@ impl Daemon {
                 return Ok(());
             }
         }
+
+        // Auto-lock only newly created files for configured extensions.
+        // Never auto-lock an already tracked CAD file when a content edit or
+        // an unlock-induced Windows attribute notification is observed.
+        let already_tracked = existing
+            .as_ref()
+            .is_some_and(|file| file.synced_version > 0);
+        if should_auto_lock_new_file(created_event, already_tracked) && self.should_auto_lock(rel) {
+            let _ = self.lock_files(&[rel.as_str().to_string()], None).await;
+        }
+
         self.state
             .set_local_modified(rel.as_str(), &hash, size, mtime_ns)?;
         self.commit_file(rel).await
@@ -149,12 +159,18 @@ impl Daemon {
 
         let fs2 = fs.clone();
         let tmpdir2 = tmpdir.0.clone();
-        let chunks: Vec<PendingChunk> =
-            tokio::task::spawn_blocking(move || -> Result<Vec<PendingChunk>> {
+        let (chunks, chunked_hash, chunked_size): (Vec<PendingChunk>, String, u64) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
                 let f = std::fs::File::open(&fs2)?;
                 let mut out = Vec::new();
+                let mut whole_hasher = blake3::Hasher::new();
+                let mut total_size = 0u64;
                 for c in pdm_core::chunker::chunk_reader(std::io::BufReader::new(f), &ccfg) {
                     let c = c?;
+                    whole_hasher.update(&c.data);
+                    total_size = total_size
+                        .checked_add(c.data.len() as u64)
+                        .ok_or_else(|| anyhow::anyhow!("file size overflow while chunking"))?;
                     let hash = blake3_hex(&c.data);
                     let (stored, was_zstd) = compress(&c.data, 3)?;
                     let codec = if was_zstd { "zstd" } else { "none" };
@@ -171,9 +187,24 @@ impl Daemon {
                         tmp,
                     });
                 }
-                Ok(out)
+                Ok((
+                    out,
+                    whole_hasher.finalize().to_hex().to_string(),
+                    total_size,
+                ))
             })
             .await??;
+
+        // Pass 1 hashes the input for the manifest; pass 2 chunks and stages
+        // it for upload. Editors on Windows can briefly keep writing or
+        // replacing files around unlock, so refuse to publish a manifest if
+        // those two reads observed different snapshots.
+        if chunked_hash != whole_hash || chunked_size != file_size {
+            let message = "file changed while preparing commit; retry after the write finishes";
+            self.state
+                .set_sync_state(rel.as_str(), "ERROR", Some(message))?;
+            anyhow::bail!("{message}");
+        }
 
         // unique hashes for missing query
         let mut uniq: Vec<String> = Vec::new();
@@ -262,7 +293,11 @@ impl Daemon {
                     .set_sync_state(rel.as_str(), "CONFLICT", Some(&body))?;
                 anyhow::bail!("commit conflict: {body}");
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                self.state
+                    .set_sync_state(rel.as_str(), "ERROR", Some(&e.to_string()))?;
+                return Err(e.into());
+            }
         };
 
         let mtime_ns = std::fs::metadata(&fs)
@@ -281,5 +316,18 @@ impl Daemon {
         )?;
         tracing::info!(path = %rel, version, "committed new version");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod auto_lock_tests {
+    use super::should_auto_lock_new_file;
+
+    #[test]
+    fn auto_lock_is_only_requested_for_new_file_create_events() {
+        assert!(should_auto_lock_new_file(true, false));
+        assert!(!should_auto_lock_new_file(false, false));
+        assert!(!should_auto_lock_new_file(true, true));
+        assert!(!should_auto_lock_new_file(false, true));
     }
 }

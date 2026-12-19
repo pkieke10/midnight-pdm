@@ -6,6 +6,9 @@ export struct FileRow {
     version: string,
     lock: string,
     path: string,
+    folder: string,
+    is-folder: bool,
+    is-selected: bool,
 }
 
 export struct VersionRow {
@@ -41,6 +44,7 @@ export component MainWindow inherits Window {
     in-out property <int> vault-index: 0;
     in-out property <string> filter-text: "";
     in-out property <string> selected-path: "";
+    in-out property <int> selected-count: 0;
     in-out property <string> wiz-server: "";
     in-out property <string> wiz-user: "";
     in-out property <string> wiz-pass: "";
@@ -66,10 +70,11 @@ export component MainWindow inherits Window {
     callback do-reset();
     callback do-restore(int);
     callback do-close-history();
-    callback row-clicked(string);
+    callback row-clicked(string, bool);
     callback row-lock(string);
     callback row-unlock(string);
     callback row-history(string);
+    callback row-folder-toggle(string);
     callback wiz-auth();
     callback wiz-fetch-vaults();
     callback wiz-create-vault();
@@ -183,17 +188,50 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
                 VerticalLayout {
                     for row[i] in root.files : Rectangle {
-                        height: 30px;
-                        background: row.path == root.selected-path ? #1b2334 : #121826;
+                        height: row.is-folder ? 32px : 30px;
+                        background: row.is-folder ? #171f2d
+                            : row.is-selected ? #1b2334 : #121826;
                         border-radius: 4px;
                         border-width: 1px;
-                        border-color: row.path == root.selected-path ? #3b4a6b : #1d2637;
+                        border-color: row.is-folder ? #27334a
+                            : row.is-selected ? #3b4a6b : #1d2637;
 
                         TouchArea {
+                            enabled: row.is-folder;
                             mouse-cursor: pointer;
-                            clicked => { root.row-clicked(row.path); }
+                            clicked => {
+                                if row.is-folder {
+                                    root.row-folder-toggle(row.folder);
+                                }
+                            }
                         }
-                        HorizontalLayout {
+                        if row.is-folder : HorizontalLayout {
+                            padding-left: 10px; padding-right: 8px;
+                            spacing: 10px;
+                            Text {
+                                text: row.icon;
+                                color: #94a3b8;
+                                width: 18px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: row.path;
+                                color: #cbd5e1;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: row.version;
+                                color: #64748b;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if !row.is-folder : HorizontalLayout {
                             padding-left: 10px; padding-right: 8px;
                             spacing: 14px;
                             Text {
@@ -252,6 +290,16 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
+                        if !row.is-folder : TouchArea {
+                            x: 0; y: 0; width: max(0px, parent.width - 164px); height: 100%;
+                            mouse-cursor: pointer;
+                            pointer-event(event) => {
+                                if event.button == PointerEventButton.left
+                                    && event.kind == PointerEventKind.down {
+                                    root.row-clicked(row.path, event.modifiers.shift);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -268,17 +316,17 @@ export component MainWindow inherits Window {
                     spacing: 8px;
                     Button {
                         text: "Lock selected";
-                        enabled: root.selected-path != "";
+                        enabled: root.selected-count > 0;
                         clicked => { root.do-lock(); }
                     }
                     Button {
                         text: "Unlock & Sync";
-                        enabled: root.selected-path != "";
+                        enabled: root.selected-count > 0;
                         clicked => { root.do-unlock(); }
                     }
                     Button {
                         text: "History";
-                        enabled: root.selected-path != "";
+                        enabled: root.selected-count == 1;
                         clicked => { root.do-history(); }
                     }
                     Button {
@@ -291,7 +339,11 @@ export component MainWindow inherits Window {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Text {
-                        text: root.selected-path == "" ? "— select a file or use row buttons" : "selected: " + root.selected-path;
+                        text: root.selected-count == 0
+                            ? "— select a file or use row buttons"
+                            : root.selected-count == 1
+                            ? "selected: " + root.selected-path
+                                : "\{root.selected-count} files selected";
                         color: #64748b;
                         font-size: 12px;
                         vertical-alignment: center;

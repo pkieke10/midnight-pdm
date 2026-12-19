@@ -11,12 +11,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub enum VaultEvent {
+    Created(RelPath),
     Changed(RelPath),
     Deleted(RelPath),
 }
 
 struct Pending {
     last: Instant,
+    created: bool,
 }
 
 /// Spawn the watcher thread. Returns a receiver of debounced vault events.
@@ -26,7 +28,7 @@ pub fn spawn(
     debounce: Duration,
 ) -> std::io::Result<Receiver<VaultEvent>> {
     let (tx, rx) = channel::<VaultEvent>();
-    let (raw_tx, raw_rx) = channel::<(PathBuf, bool)>();
+    let (raw_tx, raw_rx) = channel::<(PathBuf, bool, bool)>();
 
     // notify watcher on its own thread
     let root_for_events = vault_root.clone();
@@ -73,14 +75,15 @@ pub fn spawn(
                 None => Duration::from_secs(3600),
             };
             match raw_rx.recv_timeout(wait.min(Duration::from_secs(3600))) {
-                Ok((path, _deleted)) => {
+                Ok((path, _deleted, created)) => {
                     if let Some(rel) = RelPath::from_fs_path(&vault2, &path) {
                         if ignore2.is_ignored(rel.as_str()) {
                             continue;
                         }
                         let key = rel.as_str().to_string();
-                        let entry = pending.entry(key).or_insert(Pending { last: now });
+                        let entry = pending.entry(key).or_insert(Pending { last: now, created });
                         entry.last = Instant::now();
+                        entry.created |= created;
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -96,12 +99,14 @@ pub fn spawn(
                 .map(|(k, _)| k.clone())
                 .collect();
             for key in due {
-                pending.remove(&key);
+                let was_created = pending.remove(&key).is_some_and(|p| p.created);
                 if let Ok(rel) = RelPath::new(&key) {
                     let fs = rel.to_fs_path(&vault2);
                     let deleted = !fs.exists();
                     let ev = if deleted {
                         VaultEvent::Deleted(rel)
+                    } else if was_created {
+                        VaultEvent::Created(rel)
                     } else {
                         VaultEvent::Changed(rel)
                     };
@@ -116,14 +121,19 @@ pub fn spawn(
     Ok(rx)
 }
 
-fn handle_notify_event(ev: &Event, _root: &Path, tx: &std::sync::mpsc::Sender<(PathBuf, bool)>) {
+fn handle_notify_event(
+    ev: &Event,
+    _root: &Path,
+    tx: &std::sync::mpsc::Sender<(PathBuf, bool, bool)>,
+) {
     use notify::event::RemoveKind;
     let _ = RemoveKind::Any; // keep import used across notify versions
+    let created = matches!(ev.kind, EventKind::Create(_));
     for p in &ev.paths {
         let deleted = match ev.kind {
             EventKind::Remove(_) => true,
             _ => !p.exists(),
         };
-        let _ = tx.send((p.clone(), deleted));
+        let _ = tx.send((p.clone(), deleted, created));
     }
 }

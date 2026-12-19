@@ -20,7 +20,7 @@ function Gate() {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-background">
         <img
-          src="/ui/logo.png"
+          src="/ui/logo.svg"
           alt=""
           className="h-14 w-14 rounded-xl border border-input/60 opacity-90 shadow-panel"
         />

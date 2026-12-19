@@ -4,13 +4,21 @@ import { toast } from 'sonner'
 import { api } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { shortId } from '../lib/format'
-import { Button } from '../components/ui/button'
+import { Button, buttonVariants } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { Label } from '../components/ui/label'
 import { Badge } from '../components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card'
 import { Icon } from '../components/icons'
 import { cn } from '../lib/utils'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '../components/ui/dialog'
 
 function copy(text: string, label = 'Copied to clipboard') {
   navigator.clipboard.writeText(text).then(
@@ -59,6 +67,47 @@ function SecretInput({
   )
 }
 
+interface UpdateInfo {
+  tag: string
+  url: string
+  published_at: string
+  current_version: string
+  assets: { name: string; browser_download_url: string; size: number }[]
+}
+
+function versionParts(value: string) {
+  const match = value.trim().replace(/^[vV]/, '').split('+')[0]
+  const [core, prerelease] = match.split('-', 2)
+  const numbers = core.split('.').map((part) => Number.parseInt(part, 10))
+  if (numbers.some((part) => !Number.isFinite(part))) return null
+  return { numbers, prerelease }
+}
+
+function isNewerVersion(latest: string, current: string) {
+  const a = versionParts(latest)
+  const b = versionParts(current)
+  if (!a || !b) return false
+  for (let i = 0; i < Math.max(a.numbers.length, b.numbers.length); i += 1) {
+    const av = a.numbers[i] ?? 0
+    const bv = b.numbers[i] ?? 0
+    if (av !== bv) return av > bv
+  }
+  if (a.prerelease === b.prerelease) return false
+  if (!a.prerelease) return true
+  if (!b.prerelease) return false
+  return a.prerelease.localeCompare(b.prerelease, undefined, { numeric: true }) > 0
+}
+
+function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return ''
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function releaseDate(value: string) {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? null : date.toLocaleDateString()
+}
+
 export default function AccountPage() {
   const { user } = useAuth()
 
@@ -66,6 +115,11 @@ export default function AccountPage() {
   const [pw2, setPw2] = useState('')
   const [ttl, setTtl] = useState('30')
   const [sessionToken, setSessionToken] = useState<{ token: string; days: number } | null>(null)
+
+  const [updateOpen, setUpdateOpen] = useState(false)
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
+  const [updateError, setUpdateError] = useState<string | null>(null)
+  const [updateChecking, setUpdateChecking] = useState(false)
 
   const setPwMut = useMutation({
     mutationFn: (password: string) => api.setPassword(password),
@@ -84,6 +138,20 @@ export default function AccountPage() {
       toast.success('Session token created')
     },
     onError: (e: Error) => toast.error(e.message),
+  })
+
+  const updateMut = useMutation({
+    mutationFn: () => api.getUpdateLatest(),
+    onSuccess: (info) => {
+      setUpdateInfo(info)
+      setUpdateError(null)
+      setUpdateOpen(true)
+    },
+    onError: (e: Error) => {
+      setUpdateError(e.message)
+      setUpdateOpen(true)
+    },
+    onSettled: () => setUpdateChecking(false),
   })
 
   const pwTooShort = pw1.length > 0 && pw1.length < 8
@@ -113,6 +181,13 @@ export default function AccountPage() {
       return
     }
     sessionMut.mutate()
+  }
+
+  const checkUpdates = () => {
+    setUpdateChecking(true)
+    setUpdateInfo(null)
+    setUpdateError(null)
+    updateMut.mutate()
   }
 
   const role = user?.role ?? 'member'
@@ -205,83 +280,216 @@ export default function AccountPage() {
         </Card>
       </div>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Session token</CardTitle>
-          <CardDescription>
-            Create a long-lived token for the CLI or daemon. It grants your account access until it
-            expires.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-5">
-          <form onSubmit={submitSession} className="flex flex-wrap items-end gap-3" noValidate>
-            <div className="space-y-2">
-              <Label htmlFor="ttl">Lifetime (days)</Label>
-              <Input
-                id="ttl"
-                type="number"
-                min={1}
-                max={3650}
-                step={1}
-                value={ttl}
-                onChange={(e) => setTtl(e.target.value)}
-                aria-describedby="ttl-help"
-                aria-invalid={!ttlValid || undefined}
-                className={cn('w-32', !ttlValid && 'border-red-400/60')}
-              />
+      <div className="space-y-5">
+        <Card>
+          <CardHeader>
+            <CardTitle>Session token</CardTitle>
+            <CardDescription>
+              Create a long-lived token for the CLI or daemon. It grants your account access until it
+              expires.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-5">
+            <form onSubmit={submitSession} className="flex flex-wrap items-end gap-3" noValidate>
+              <div className="space-y-2">
+                <Label htmlFor="ttl">Lifetime (days)</Label>
+                <Input
+                  id="ttl"
+                  type="number"
+                  min={1}
+                  max={3650}
+                  step={1}
+                  value={ttl}
+                  onChange={(e) => setTtl(e.target.value)}
+                  aria-describedby="ttl-help"
+                  aria-invalid={!ttlValid || undefined}
+                  className={cn('w-32', !ttlValid && 'border-red-400/60')}
+                />
+              </div>
+              <Button
+                type="submit"
+                disabled={sessionMut.isPending || !ttlValid}
+                className="h-9"
+              >
+                {sessionMut.isPending ? 'Generating…' : 'Generate token'}
+              </Button>
+              <p
+                id="ttl-help"
+                className={cn(
+                  'w-full text-xs leading-relaxed',
+                  ttlValid ? 'text-muted-foreground' : 'text-red-300'
+                )}
+              >
+                The server accepts 1 to 3650 days (10 years).
+              </p>
+            </form>
+
+            {sessionToken && (
+              <div className="rounded-lg border border-brand/20 bg-brand/[0.06] p-4">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-medium text-brand">New session token</div>
+                  <Badge variant="secondary">
+                    expires in {sessionToken.days} day{sessionToken.days === 1 ? '' : 's'}
+                  </Badge>
+                </div>
+                <code className="block select-all break-all rounded-md border border-border/80 bg-surface/90 p-3 font-mono text-xs leading-relaxed text-foreground">
+                  {sessionToken.token}
+                </code>
+                <div className="mt-3 flex items-start justify-between gap-3">
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    Copy it now. You will not be able to view it again after leaving this page.
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="shrink-0"
+                    onClick={() => copy(sessionToken.token, 'Session token copied')}
+                  >
+                    <Icon name="copy" className="h-3.5 w-3.5" />
+                    Copy
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <div className="rounded-lg border border-border/80 bg-surface/60 p-3.5 text-xs leading-relaxed text-muted-foreground">
+              Tokens are shown only once. Store them like passwords and prefer the shortest lifetime
+              that fits the device or script.
             </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Software update</CardTitle>
+            <CardDescription>
+              Check the latest published release and download an installer or package for your device.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
             <Button
-              type="submit"
-              disabled={sessionMut.isPending || !ttlValid}
-              className="h-9"
+              onClick={checkUpdates}
+              disabled={updateChecking}
+              variant="outline"
+              className="w-full sm:w-auto"
+              aria-live="polite"
             >
-              {sessionMut.isPending ? 'Generating…' : 'Generate token'}
-            </Button>
-            <p
-              id="ttl-help"
-              className={cn(
-                'w-full text-xs leading-relaxed',
-                ttlValid ? 'text-muted-foreground' : 'text-red-300'
+              {updateChecking ? (
+                <>
+                  <Icon name="refresh" className="mr-2 h-4 w-4 animate-spin" />
+                  Checking…
+                </>
+              ) : (
+                <>
+                  <Icon name="refresh" className="mr-2 h-4 w-4" />
+                  Check for updates
+                </>
               )}
-            >
-              The server accepts 1 to 3650 days (10 years).
-            </p>
-          </form>
+            </Button>
 
-          {sessionToken && (
-            <div className="rounded-lg border border-brand/20 bg-brand/[0.06] p-4">
-              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-medium text-brand">New session token</div>
-                <Badge variant="secondary">
-                  expires in {sessionToken.days} day{sessionToken.days === 1 ? '' : 's'}
-                </Badge>
-              </div>
-              <code className="block select-all break-all rounded-md border border-border/80 bg-surface/90 p-3 font-mono text-xs leading-relaxed text-foreground">
-                {sessionToken.token}
-              </code>
-              <div className="mt-3 flex items-start justify-between gap-3">
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  Copy it now. You will not be able to view it again after leaving this page.
-                </p>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="shrink-0"
-                  onClick={() => copy(sessionToken.token, 'Session token copied')}
-                >
-                  <Icon name="copy" className="h-3.5 w-3.5" />
-                  Copy
-                </Button>
-              </div>
-            </div>
-          )}
+            <Dialog open={updateOpen} onOpenChange={setUpdateOpen}>
+              <DialogContent className="max-w-lg">
+                <DialogHeader>
+                  <DialogTitle>Software Update</DialogTitle>
+                  <DialogDescription>
+                    {updateInfo ? (
+                      <>
+                        {isNewerVersion(updateInfo.tag, updateInfo.current_version)
+                          ? 'An update is available.'
+                          : 'You’re up to date.'}{' '}
+                        Current{' '}
+                        <span className="font-mono text-foreground">
+                          v{updateInfo.current_version}
+                        </span>{' '}
+                        · latest <span className="font-mono text-foreground">{updateInfo.tag}</span>
+                        {releaseDate(updateInfo.published_at) && (
+                          <> · published {releaseDate(updateInfo.published_at)}</>
+                        )}
+                      </>
+                    ) : (
+                      updateError
+                        ? 'Could not retrieve release information.'
+                        : 'No release information available.'
+                    )}
+                  </DialogDescription>
+                </DialogHeader>
 
-          <div className="rounded-lg border border-border/80 bg-surface/60 p-3.5 text-xs leading-relaxed text-muted-foreground">
-            Tokens are shown only once. Store them like passwords and prefer the shortest lifetime
-            that fits the device or script.
-          </div>
-        </CardContent>
-      </Card>
+                {updateError && (
+                  <div className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">
+                    <strong>Error:</strong> {updateError}
+                  </div>
+                )}
+
+                {updateInfo && isNewerVersion(updateInfo.tag, updateInfo.current_version) && (
+                  <div className="space-y-3">
+                    {updateInfo.assets.length > 0 ? (
+                      <div className="divide-y divide-border overflow-hidden rounded-lg border border-border/80 bg-surface/60">
+                        {updateInfo.assets.map((asset) => (
+                          <a
+                            key={asset.name}
+                            href={asset.browser_download_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex min-w-0 items-center justify-between gap-3 px-3.5 py-3 text-sm transition-colors hover:bg-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+                          >
+                            <span className="min-w-0 break-all font-mono text-xs text-foreground">
+                              {asset.name}
+                            </span>
+                            <span className="shrink-0 text-xs text-muted-foreground">
+                              {formatBytes(asset.size) || 'Download'}
+                            </span>
+                          </a>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="rounded-lg border border-border/80 bg-surface/60 p-3 text-sm text-muted-foreground">
+                        This release has no downloadable assets. Open the release page for details.
+                      </p>
+                    )}
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      The web console can’t replace the server or desktop app for you. Download the
+                      matching package, install it on the machine you want to update, then restart
+                      its PDM services.
+                    </p>
+                  </div>
+                )}
+
+                {updateInfo && !isNewerVersion(updateInfo.tag, updateInfo.current_version) && (
+                  <p className="rounded-lg border border-border/80 bg-surface/60 p-3 text-sm text-muted-foreground">
+                    This installation is already on the latest release. No update is needed.
+                  </p>
+                )}
+
+                <DialogFooter>
+                  <Button variant="outline" onClick={() => setUpdateOpen(false)}>
+                    Close
+                  </Button>
+                  {updateInfo?.url && isNewerVersion(updateInfo.tag, updateInfo.current_version) && (
+                    <a
+                      href={updateInfo.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={buttonVariants()}
+                    >
+                      View on GitHub
+                    </a>
+                  )}
+                  {updateError && (
+                    <Button
+                      onClick={() => {
+                        setUpdateOpen(false)
+                        checkUpdates()
+                      }}
+                    >
+                      Try again
+                    </Button>
+                  )}
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          </CardContent>
+        </Card>
+      </div>
     </div>
   )
 }
