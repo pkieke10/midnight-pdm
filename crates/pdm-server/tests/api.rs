@@ -19,6 +19,13 @@ fn test_app() -> TestApp {
 }
 
 fn test_app_at(tmp: tempfile::TempDir) -> TestApp {
+    test_app_with_backups(tmp, None)
+}
+
+fn test_app_with_backups(
+    tmp: tempfile::TempDir,
+    backup_destination_dir: Option<std::path::PathBuf>,
+) -> TestApp {
     let db = Arc::new(Db::open(&tmp.path().join("pdm.db")).unwrap());
     let blobs: Arc<dyn BlobStore> = Arc::new(LocalBlobStore::new(tmp.path().join("blobs")));
     let manifests = Arc::new(ManifestStore::new(tmp.path().join("manifests")));
@@ -37,15 +44,19 @@ fn test_app_at(tmp: tempfile::TempDir) -> TestApp {
         allow_admin_force_unlock: true,
         backup_enabled: false,
         backup_interval_minutes: 60,
-        backup_destination_dir: None,
+        backup_destination_dir,
         retain_snapshots: 168,
+        backup_gc_grace_hours: 24,
+        storage_warning_percent: 80,
+        storage_critical_percent: 90,
         update_github_repo: String::new(),
     });
     let state = AppState {
         db: db.clone(),
         blobs,
         manifests,
-        config: cfg,
+        config: cfg.clone(),
+        maintenance: pdm_server::maintenance::Maintenance::new(cfg),
         events,
         update_cache: Arc::new(std::sync::Mutex::new(None)),
         login_guard: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -2078,4 +2089,145 @@ async fn upgrade_preserves_existing_access_and_indexes_historical_chunks() {
     )
     .await;
     assert_eq!(vaults, serde_json::json!([{"id":"vault-1","name":"main"}]));
+}
+
+#[tokio::test]
+async fn storage_and_backup_api_requires_admin_for_every_route() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    for role in ["member", "readonly"] {
+        app.db
+            .create_user(role, role, &api::token_hash(role), role, None)
+            .unwrap();
+    }
+    let routes = [
+        (Method::GET, "/api/v1/admin/storage"),
+        (Method::GET, "/api/v1/admin/storage/vaults"),
+        (Method::GET, "/api/v1/admin/backups"),
+        (Method::POST, "/api/v1/admin/storage/refresh"),
+        (Method::POST, "/api/v1/admin/backups/create"),
+        (Method::POST, "/api/v1/admin/backups/snapshot-1/verify"),
+        (Method::POST, "/api/v1/admin/backups/gc/dry-run"),
+    ];
+    for (method, uri) in routes {
+        assert_eq!(
+            call(&app, method.clone(), uri, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        for role in ["member", "readonly"] {
+            assert_eq!(
+                call(&app, method.clone(), uri, Some(role), None).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let expected = match method {
+            Method::GET => StatusCode::OK,
+            _ if uri.ends_with("/refresh") => StatusCode::ACCEPTED,
+            _ => StatusCode::CONFLICT, // no destination configured
+        };
+        assert_eq!(
+            call(&app, method, uri, Some(&admin), None).await.0,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn backup_api_runs_jobs_and_rejects_overlapping_operations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let destination = tmp.path().join("backups");
+    let live = tmp.path().join("live");
+    std::fs::create_dir(&live).unwrap();
+    let app = test_app_with_backups(tempfile::tempdir_in(live).unwrap(), Some(destination));
+    let token = seed_admin(&app);
+    let uri = "/api/v1/admin/backups";
+    let (status, operation) = call(
+        &app,
+        Method::POST,
+        &format!("{uri}/create"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // The single-threaded Tokio runtime has not yielded to the spawned job yet.
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("{uri}/gc/dry-run"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let wait = |id: String| {
+        let app = &app;
+        let token = &token;
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let (_, data) = call(app, Method::GET, uri, Some(token), None).await;
+                    if data["last_operation"]["id"] == id && data["refreshing"] == false {
+                        return data;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let data = wait(operation["id"].as_str().unwrap().into()).await;
+    assert_eq!(data["last_operation"]["error"], serde_json::Value::Null);
+    assert_eq!(data["retained_snapshots"], 1);
+    let snapshot = data["last_success"]["id"].as_str().unwrap();
+    let (status, verify) = call(
+        &app,
+        Method::POST,
+        &format!("{uri}/{snapshot}/verify"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let data = wait(verify["id"].as_str().unwrap().into()).await;
+    assert_eq!(data["inventory"]["snapshots"][0]["id"], snapshot);
+    assert!(data["inventory"]["snapshots"][0]["verification"]["at"].is_number());
+    let (status, operation) = call(
+        &app,
+        Method::POST,
+        &format!("{uri}/gc/dry-run"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let data = wait(operation["id"].as_str().unwrap().into()).await;
+    assert_eq!(data["last_operation"]["result"]["dry_run"], true);
+}
+
+#[tokio::test]
+async fn a_retry_with_a_different_encoding_keeps_chunk_metadata_consistent() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let payload = b"same bytes with multiple encodings";
+    let hash = pdm_core::hash::blake3_hex(payload);
+    let blobs = LocalBlobStore::new(app._tmp.path().join("blobs"));
+    // Simulate an upload interrupted after publishing the raw blob but
+    // before inserting its row in SQLite.
+    blobs.put(&hash, payload).unwrap();
+    let body = zstd::encode_all(&payload[..], 3).unwrap();
+    let uri = format!("/api/v1/chunks/{hash}?codec=zstd");
+    let request = Request::put(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+        .body(Body::from(body))
+        .unwrap();
+    let result = tower::ServiceExt::oneshot(app.router.clone(), request)
+        .await
+        .unwrap();
+    assert_eq!(result.status(), StatusCode::CREATED);
+    let chunk = app.db.get_chunk(&hash).unwrap().unwrap();
+    assert_eq!(chunk.codec, "none");
+    assert_eq!(chunk.stored_size, payload.len() as i64);
+    assert_eq!(blobs.get(&hash).unwrap(), payload);
 }

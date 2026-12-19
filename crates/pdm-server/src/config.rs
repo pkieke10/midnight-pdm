@@ -33,6 +33,12 @@ pub struct ServerConfig {
     pub backup_destination_dir: Option<PathBuf>,
     #[serde(default = "default_retain")]
     pub retain_snapshots: usize,
+    #[serde(default = "default_gc_grace")]
+    pub backup_gc_grace_hours: u64,
+    #[serde(default = "default_warning")]
+    pub storage_warning_percent: u8,
+    #[serde(default = "default_critical")]
+    pub storage_critical_percent: u8,
 
     /// GitHub repo ("owner/name") used by /api/v1/update/latest. Empty disables.
     /// Env override: PDM_UPDATE_REPO.
@@ -69,6 +75,15 @@ fn default_backup_interval() -> u64 {
 fn default_retain() -> usize {
     168
 }
+fn default_gc_grace() -> u64 {
+    24
+}
+fn default_warning() -> u8 {
+    80
+}
+fn default_critical() -> u8 {
+    90
+}
 
 #[derive(Debug, Deserialize)]
 struct FileConfig {
@@ -95,6 +110,8 @@ struct DbSection {
 struct StorageSection {
     backend: Option<String>,
     local_blobs_dir: Option<PathBuf>,
+    warning_percent: Option<u8>,
+    critical_percent: Option<u8>,
 }
 #[derive(Debug, Deserialize)]
 struct LocksSection {
@@ -108,6 +125,7 @@ struct BackupSection {
     interval_minutes: Option<u64>,
     destination_dir: Option<PathBuf>,
     retain_snapshots: Option<usize>,
+    gc_grace_hours: Option<u64>,
 }
 
 /// Load server config from `path`, or built-in defaults when `None`.
@@ -132,6 +150,45 @@ pub fn parse(text: &str) -> anyhow::Result<ServerConfig> {
         .as_ref()
         .and_then(|s| s.data_dir.clone())
         .unwrap_or_else(default_data_dir);
+
+    let interval = cfg
+        .backup
+        .as_ref()
+        .and_then(|b| b.interval_minutes)
+        .unwrap_or_else(default_backup_interval);
+    let retain = cfg
+        .backup
+        .as_ref()
+        .and_then(|b| b.retain_snapshots)
+        .unwrap_or_else(default_retain);
+    let grace = cfg
+        .backup
+        .as_ref()
+        .and_then(|b| b.gc_grace_hours)
+        .unwrap_or_else(default_gc_grace);
+    let warning = cfg
+        .storage
+        .as_ref()
+        .and_then(|s| s.warning_percent)
+        .unwrap_or_else(default_warning);
+    let critical = cfg
+        .storage
+        .as_ref()
+        .and_then(|s| s.critical_percent)
+        .unwrap_or_else(default_critical);
+    anyhow::ensure!(
+        (1..=525_600).contains(&interval),
+        "backup.interval_minutes must be between 1 and 525600"
+    );
+    anyhow::ensure!(retain > 0, "backup.retain_snapshots must be positive");
+    anyhow::ensure!(
+        (1..=87_600).contains(&grace),
+        "backup.gc_grace_hours must be between 1 and 87600"
+    );
+    anyhow::ensure!(
+        warning > 0 && warning < critical && critical <= 100,
+        "storage thresholds must satisfy 0 < warning_percent < critical_percent <= 100"
+    );
 
     Ok(ServerConfig {
         bind_addr: cfg
@@ -170,17 +227,12 @@ pub fn parse(text: &str) -> anyhow::Result<ServerConfig> {
             .and_then(|l| l.allow_admin_force_unlock)
             .unwrap_or_else(default_true),
         backup_enabled: cfg.backup.as_ref().and_then(|b| b.enabled).unwrap_or(false),
-        backup_interval_minutes: cfg
-            .backup
-            .as_ref()
-            .and_then(|b| b.interval_minutes)
-            .unwrap_or_else(default_backup_interval),
+        backup_interval_minutes: interval,
         backup_destination_dir: cfg.backup.as_ref().and_then(|b| b.destination_dir.clone()),
-        retain_snapshots: cfg
-            .backup
-            .as_ref()
-            .and_then(|b| b.retain_snapshots)
-            .unwrap_or_else(default_retain),
+        retain_snapshots: retain,
+        backup_gc_grace_hours: grace,
+        storage_warning_percent: warning,
+        storage_critical_percent: critical,
         update_github_repo: std::env::var("PDM_UPDATE_REPO")
             .unwrap_or_else(|_| "pkieke10/midnight-pdm".into()),
     })
@@ -273,6 +325,35 @@ retain_snapshots = 7
             Some(PathBuf::from("/srv/backups"))
         );
         assert_eq!(cfg.retain_snapshots, 7);
+    }
+
+    #[test]
+    fn validates_storage_thresholds_and_backup_settings() {
+        let defaults = parse("").unwrap();
+        assert_eq!(
+            (
+                defaults.storage_warning_percent,
+                defaults.storage_critical_percent
+            ),
+            (80, 90)
+        );
+        assert_eq!(defaults.backup_gc_grace_hours, 24);
+        let cfg =
+            parse("[storage]\nwarning_percent=75\ncritical_percent=95\n[backup]\ngc_grace_hours=4")
+                .unwrap();
+        assert_eq!(
+            (cfg.storage_warning_percent, cfg.storage_critical_percent),
+            (75, 95)
+        );
+        assert_eq!(cfg.backup_gc_grace_hours, 4);
+        assert!(parse("[storage]\nwarning_percent=95\ncritical_percent=90").is_err());
+        for setting in [
+            "gc_grace_hours=0",
+            "interval_minutes=0",
+            "retain_snapshots=0",
+        ] {
+            assert!(parse(&format!("[backup]\n{setting}")).is_err());
+        }
     }
 
     #[test]

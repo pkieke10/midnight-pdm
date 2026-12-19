@@ -14,7 +14,7 @@ sudo apt install -y build-essential pkg-config git curl
 
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
-rustc --version   # 1.85+ recommended
+rustc --version   # 1.89+ required for repository file locking
 ```
 
 `rusqlite` uses the `bundled` feature — no system SQLite/PostgreSQL dev
@@ -35,10 +35,11 @@ Or download the `pdm-server` binary from
 
 ```bash
 sudo useradd -r -s /usr/sbin/nologin -d /var/lib/pdm-server pdm
-sudo mkdir -p /etc/pdm /var/lib/pdm-server
+sudo mkdir -p /etc/pdm /var/lib/pdm-server /mnt/backups/pdm
 sudo install -m 755 target/release/pdm-server /usr/local/bin/pdm-server
 sudo cp deploy/server.toml /etc/pdm/server.toml
 sudo chown -R pdm:pdm /var/lib/pdm-server
+sudo chown pdm:pdm /mnt/backups/pdm
 ```
 
 ## 4. Configure `server.toml`
@@ -65,6 +66,7 @@ enabled = true
 interval_minutes = 60
 destination_dir = "/mnt/backups/pdm"
 retain_snapshots = 168
+gc_grace_hours = 24
 ```
 
 **TLS:** `pdm-server` doesn't terminate TLS in-process — put Caddy/Nginx in
@@ -108,7 +110,7 @@ curl http://127.0.0.1:8443/api/v1/ping   # -> ok
 ```
 
 Web UI: `http://<server>:8443/ui` — manage vaults, users, locks, files,
-versions, and your password.
+versions, and your password. Administrators can open **Storage & Backups** to check disk usage, create and verify backups, and preview garbage collection. See the [storage and backup guide](../storage-backups.md).
 
 ## 9. Vaults & users
 
@@ -136,7 +138,7 @@ PDM_ADMIN_TOKEN=<long-random> docker compose up -d
 ```
 
 Uses `deploy/Dockerfile.server` + `docker-compose.yml`; data persists in
-`pdm_data` / `pdm_backups` volumes.
+`pdm_data` / `pdm_backups` volumes. For protection against disk failure, bind-mount an independent backup drive at `/mnt/backups/pdm` inside the container. Give UID 10001 write access to that mount.
 
 ## Data locations
 
@@ -146,6 +148,6 @@ Uses `deploy/Dockerfile.server` + `docker-compose.yml`; data persists in
 | Database | `/var/lib/pdm-server/pdm.db` |
 | Chunks | `/var/lib/pdm-server/blobs/<aa>/<bb>/<hash>` |
 | Manifests | `/var/lib/pdm-server/manifests/<hash>.json` |
-| Backups | `/mnt/backups/pdm/snapshot-<unix-ts>/` |
+| Backups | `/mnt/backups/pdm/backup-repository/` |
 | Binary | `/usr/local/bin/pdm-server` |
 | Logs | `journalctl -u pdm-server` |

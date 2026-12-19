@@ -21,6 +21,7 @@ pub struct AppState {
     pub blobs: Arc<dyn BlobStore>,
     pub manifests: Arc<ManifestStore>,
     pub config: Arc<ServerConfig>,
+    pub maintenance: Arc<crate::maintenance::Maintenance>,
     /// Vault-scoped invalidation events for SSE clients.
     pub events: broadcast::Sender<String>,
     /// Short-lived cache for the GitHub latest-release proxy.
@@ -235,6 +236,7 @@ pub(crate) mod files;
 pub(crate) mod locks;
 pub(crate) mod manifests;
 mod permissions;
+mod storage;
 pub(crate) mod users;
 pub(crate) mod vaults;
 pub(crate) mod web;
@@ -276,6 +278,16 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/users/{user_id}/vaults/{vault_id}",
             put(permissions::set_grant).delete(permissions::remove_grant),
+        )
+        .route("/api/v1/admin/storage", get(storage::overview))
+        .route("/api/v1/admin/storage/vaults", get(storage::vaults))
+        .route("/api/v1/admin/storage/refresh", post(storage::refresh))
+        .route("/api/v1/admin/backups", get(storage::backups))
+        .route("/api/v1/admin/backups/create", post(storage::create))
+        .route("/api/v1/admin/backups/{id}/verify", post(storage::verify))
+        .route(
+            "/api/v1/admin/backups/gc/dry-run",
+            post(storage::dry_run_gc),
         )
         .route("/api/v1/chunks/missing", post(chunks::missing_chunks))
         .route(

@@ -1,3 +1,5 @@
+import type { Backups, Operation, StorageOverview, StorageResponse, VaultStorage } from './storage'
+
 const API_BASE = '/api/v1'
 
 export class ApiError extends Error {
@@ -118,6 +120,14 @@ export const api = {
   listVaults: () => request<Vault[]>('/vaults'),
   createVault: (name: string) =>
     request<Vault>('/vaults', { method: 'POST', body: JSON.stringify({ name }) }),
+  storage: () => request<StorageResponse<StorageOverview>>('/admin/storage'),
+  vaultStorage: () => request<StorageResponse<VaultStorage[]>>('/admin/storage/vaults'),
+  backups: () => request<Backups>('/admin/backups'),
+  refreshStorage: () => request<void>('/admin/storage/refresh', { method: 'POST' }),
+  createBackup: () => request<Operation>('/admin/backups/create', { method: 'POST' }),
+  verifyBackup: (id: string) =>
+    request<Operation>(`/admin/backups/${encodeURIComponent(id)}/verify`, { method: 'POST' }),
+  dryRunBackupGc: () => request<Operation>('/admin/backups/gc/dry-run', { method: 'POST' }),
   listUsers: () => request<User[]>('/admin/users'),
   listVaultGrants: (userId: string) =>
     request<VaultGrant[]>(`/admin/users/${encodeURIComponent(userId)}/vaults`),

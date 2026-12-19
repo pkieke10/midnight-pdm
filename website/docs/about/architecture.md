@@ -145,14 +145,13 @@ no privileged "admin" channel; authz lives on the server.
 - **axum** router under `/api/v1`: `auth`, `users`, `vaults`, `files`,
   `chunks`, `manifests`, `locks`, `changes`, `events` (SSE).
 - **SQLite** via `rusqlite` (bundled) — single file, WAL mode. `db.rs` is
-  the only SQL layer; handlers stay thin.
+  manages application metadata. Backups and inventory use separate read connections.
 - **Auth**: bearer tokens (API) or session cookies (web login). Login is
   throttled — 5 failures → 60s lockout per IP+user.
 - **Web UI**: `webui/dist` is embedded via `rust-embed`; `/` redirects to
   `/ui`, extensionless paths fall back to `index.html` (SPA routing), SSE
   accepts `?token=` for `EventSource`.
-- **Backups**: `backup.rs` snapshots `pdm.db` + manifests on an interval
-  into `destination_dir` (SQLite backup API, not file copy — safe under WAL).
+- **Backups**: the server uses SQLite’s online backup API and saves independently copied chunks and manifests in a shared repository. Retained snapshots share immutable objects. See [storage and backups](../storage-backups.md).
 
 ## Desktop UI (Slint)
 

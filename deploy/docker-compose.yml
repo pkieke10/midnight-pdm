@@ -10,6 +10,7 @@ services:
       - "8443:8443"
     volumes:
       - pdm_data:/var/lib/pdm-server
+      # For disk-failure protection, substitute a bind mount on a separate drive.
       - pdm_backups:/mnt/backups/pdm
     environment:
       - PDM_CONFIG=/etc/pdm/server.toml

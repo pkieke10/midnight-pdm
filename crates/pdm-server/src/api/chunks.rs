@@ -115,11 +115,43 @@ pub async fn put_chunk(
     if actual != hash {
         return Err((StatusCode::BAD_REQUEST, "chunk hash mismatch".into()));
     }
-    state.blobs.put(&hash, &body).map_err(err)?;
-    state
-        .db
-        .put_chunk(&hash, raw.len() as i64, body.len() as i64, codec, &hash)
-        .map_err(err)?;
+    let installed = state.blobs.put_if_absent(&hash, &body).map_err(err)?;
+    // Concurrent clients may send the same raw hash with different encodings.
+    // SQLite must describe the bytes that won the immutable filesystem write.
+    if installed {
+        state
+            .db
+            .put_chunk(&hash, raw.len() as i64, body.len() as i64, codec, &hash)
+            .map_err(err)?;
+    } else if !state.db.chunk_exists(&hash).map_err(err)? {
+        // A concurrent writer may have installed the object without reaching
+        // SQLite yet, or the previous writer may have stopped partway.
+        let stored = state.blobs.get(&hash).map_err(err)?;
+        let stored_codec = if stored == body {
+            codec
+        } else if stored == raw {
+            "none"
+        } else {
+            let decoded = decode_body_limited(&stored, "zstd", MAX_CHUNK_RAW)
+                .map_err(|(_, message)| err(anyhow::anyhow!("stored chunk {hash}: {message}")))?;
+            if decoded != raw {
+                return Err(err(anyhow::anyhow!(
+                    "stored chunk {hash} failed integrity verification"
+                )));
+            }
+            "zstd"
+        };
+        state
+            .db
+            .put_chunk(
+                &hash,
+                raw.len() as i64,
+                stored.len() as i64,
+                stored_codec,
+                &hash,
+            )
+            .map_err(err)?;
+    }
     if !is_admin(&auth.0) {
         state.db.stage_chunk(&auth.0.id, &hash).map_err(err)?;
     }

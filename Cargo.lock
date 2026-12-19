@@ -4110,7 +4110,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-cli"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4124,7 +4124,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-core"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -4138,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-daemon"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4163,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "pdm-ipc"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "interprocess",
  "serde",
@@ -4175,14 +4175,16 @@ dependencies = [
 
 [[package]]
 name = "pdm-server"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "argon2",
  "async-stream",
  "axum",
  "blake3",
+ "clap",
  "futures",
+ "libc",
  "password-hash",
  "pdm-core",
  "reqwest",
@@ -4198,12 +4200,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 
 [[package]]
 name = "pdm-ui"
-version = "0.4.8"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "image",

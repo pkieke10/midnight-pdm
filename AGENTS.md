@@ -52,14 +52,53 @@ pdm-cli setup --server http://127.0.0.1:8443 --token tok --username admin --vaul
 - pkill pattern `target/debug/pdm-daemon` matches the wrapping bash -c too —
   use `pkill -x pdm-daemon`.
 
-## Releases
+## Push and release on GitHub
 
-- Bump `version` in the root `Cargo.toml` (`[workspace.package]`) to match
-  the tag BEFORE tagging — the release workflow now fails if they differ,
-  and `pdm-ui` reports `CARGO_PKG_VERSION` for update checks.
-- Tag with `git tag -a vX.Y.Z && git push origin vX.Y.Z` — the release
-  workflow builds Windows (NSIS installer + zip) and Linux artifacts and
-  attaches them to a GitHub Release.
+- Verify `origin` is `pkieke10/midnight-pdm` and fetch `main` and existing tags.
+  Review `git status --short` and stage the intended files explicitly.
+- Check access with `gh auth status --hostname github.com`. If sign-in is
+  needed, run `gh auth login --hostname github.com --git-protocol https --web`
+  locally. Complete any password, passkey, or two-factor prompt in GitHub.
+  Run `gh auth setup-git --hostname github.com` to enable the HTTPS helper.
+- For a release, set `[workspace.package].version` in the root `Cargo.toml`,
+  update `Cargo.lock`, and add or update the upgrade notes under
+  `website/docs/releases/`. Build the web UI before building the server, run
+  the relevant tests, and commit those changes together. The release workflow
+  checks the tag against the workspace version.
+- For a direct release from an up-to-date `main`, create an annotated tag
+  and push the commit and tag together. Substitute the intended version.
+
+  ```bash
+  git tag -a vX.Y.Z -m "Midnight PDM vX.Y.Z"
+  git push --atomic https://github.com/pkieke10/midnight-pdm.git HEAD:refs/heads/main refs/tags/vX.Y.Z
+  gh run list --repo pkieke10/midnight-pdm --workflow release.yml --event push --limit 5
+  gh run watch <run-id> --repo pkieke10/midnight-pdm --exit-status
+  gh release view vX.Y.Z --repo pkieke10/midnight-pdm --json url,assets,isDraft
+  ```
+
+  If changes go through a pull request, tag the merged commit and push that
+  tag. GitHub Actions builds the Windows NSIS installer and portable ZIP
+  and the Linux tarball, then publishes the three downloads. Confirm the
+  release and assets before reporting it as published.
+
+## Incremental backups and storage administration
+
+- Version 0.5.0 stores deduplicated chunks and manifests in
+  `backup.destination_dir/backup-repository`. Each snapshot has a standalone
+  SQLite online backup and a completion marker. The copied database selects
+  the objects, including historical revisions and staged chunks.
+- Create, verify, restore, retention, and GC share a repository lock. Legacy
+  full-copy backups are still listed, verified, and restored. Retention and
+  repository GC leave legacy snapshots outside their scope.
+- Administrators use **Storage & Backups** at `/ui#/storage` to see cached
+  physical and logical usage, capacity warnings, and backup health. The UI
+  supports refresh, create, verify, and dry-run GC through the admin API.
+  Restore to a new directory and `backup gc --apply` are CLI operations.
+- See `crates/pdm-server/src/backup.rs`, `crates/pdm-server/src/storage.rs`,
+  `crates/pdm-server/src/maintenance.rs`, and
+  `website/docs/storage-backups.md`. The 168-snapshot test uses a 1 MiB
+  multi-chunk fixture. Server Clippy and tests, Linux workspace tests, web
+  and docs builds, and CLI and browser smoke tests passed.
 
 ## Web UI
 

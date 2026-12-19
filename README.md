@@ -71,6 +71,7 @@ Open **`http://<server>:8443/`** in a browser — a built-in admin panel lets yo
 - **Users** (admin): create users with username/password/role; the API token
   is shown once at creation.
 - **Locks**: view active locks per vault and force-unlock (admin).
+- **Storage & Backups** (admin): view disk and vault usage, create or verify snapshots, and preview garbage collection.
 - **Account**: set or change your password (min 8 chars, argon2-hashed).
 
 Password logins issue 30-day session tokens; daemon/CLI keep using the
@@ -104,9 +105,15 @@ per-user API token. Set the bootstrap admin password at first run with
 5. Locks are server leases (TTL + heartbeats + admin force-unlock); the
    daemon enforces read-only (`chmod a-w` / `FILE_ATTRIBUTE_READONLY`).
 
+## Backups
+
+Configure `[backup]` in `server.toml` and give the server write access to a dedicated backup location, preferably a separately mounted drive. Incremental snapshots share independently copied chunks and manifests and keep a consistent SQLite database per snapshot. The server CLI supports creation, listing, verification, restoration to a new directory, and garbage collection. Existing full-copy backups remain available.
+
+Read the [storage and backup guide](website/docs/storage-backups.md) for configuration, recovery procedures, legacy backups, and storage metrics. See the [v0.5.0 upgrade notes](website/docs/releases/v0.5.0.md) for the first incremental backup after an upgrade.
+
 ## Deploy
 
-- `deploy/server.toml` — server config (SQLite default, local/S3 blobs, lock TTLs, backup schedule)
+- `deploy/server.toml` — server config (SQLite, local blobs, lock TTLs, backup schedule and storage warnings)
 - `deploy/client.toml` — client config template
 - `deploy/docker-compose.yml` + `deploy/Dockerfile.server`
 - `deploy/pdm-daemon.service` — systemd **user** unit

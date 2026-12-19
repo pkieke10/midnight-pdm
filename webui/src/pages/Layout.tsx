@@ -9,9 +9,10 @@ import FilesPage from './Files'
 import LocksPage from './Locks'
 import UsersPage from './Users'
 import AccountPage from './Account'
+import StoragePage from './Storage'
 
-type Page = 'files' | 'locks' | 'vaults' | 'users' | 'account'
-const PAGES: Page[] = ['files', 'locks', 'vaults', 'users', 'account']
+type Page = 'files' | 'locks' | 'vaults' | 'users' | 'storage' | 'account'
+const PAGES: Page[] = ['files', 'locks', 'vaults', 'users', 'storage', 'account']
 
 interface NavItem {
   id: Page
@@ -32,6 +33,7 @@ const GROUPS: { label: string; items: NavItem[] }[] = [
   {
     label: 'Server',
     items: [
+      { id: 'storage', label: 'Storage & Backups', icon: 'storage', adminOnly: true },
       { id: 'users', label: 'Users', icon: 'users', adminOnly: true },
       { id: 'account', label: 'Account', icon: 'account' },
     ],
@@ -54,6 +56,10 @@ const META: Record<Page, { title: string; description: string }> = {
   users: {
     title: 'Users',
     description: 'Accounts, roles, and API tokens for this server.',
+  },
+  storage: {
+    title: 'Storage & Backups',
+    description: 'Review disk usage, vault storage, and server snapshots.',
   },
   account: {
     title: 'Account',
@@ -161,7 +167,7 @@ export default function Layout() {
   const [page, setPage] = useState<Page>(pageFromHash)
   const [mobileOpen, setMobileOpen] = useState(false)
 
-  const effectivePage: Page = page === 'users' && !isAdmin ? 'files' : page
+  const effectivePage: Page = (page === 'users' || page === 'storage') && !isAdmin ? 'files' : page
   const meta = META[effectivePage]
 
   useEffect(() => {
@@ -259,6 +265,7 @@ export default function Layout() {
             {effectivePage === 'locks' && <LocksPage />}
             {effectivePage === 'vaults' && <VaultsPage />}
             {effectivePage === 'users' && isAdmin && <UsersPage />}
+            {effectivePage === 'storage' && isAdmin && <StoragePage />}
             {effectivePage === 'account' && <AccountPage />}
           </div>
         </main>

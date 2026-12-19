@@ -10,6 +10,8 @@ const sidebars: SidebarsConfig = {
       items: ['install/server-ubuntu', 'install/server-windows', 'install/client'],
     },
     'usage',
+    'storage-backups',
+    {type: 'category', label: 'Release notes', items: ['releases/v0.5.0']},
     {
       type: 'category',
       label: 'Project',

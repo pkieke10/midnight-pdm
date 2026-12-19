@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { cn } from '../lib/utils'
 
 export type IconName =
+  | 'storage'
   | 'files'
   | 'locks'
   | 'vaults'
@@ -26,6 +27,13 @@ export type IconName =
   | 'more'
 
 const paths: Record<IconName, ReactNode> = {
+  storage: (
+    <>
+      <path d="M4 12.5 6.2 6a2 2 0 0 1 1.9-1.4h7.8A2 2 0 0 1 17.8 6l2.2 6.5" />
+      <rect x="4" y="12.5" width="16" height="6.9" rx="1.8" />
+      <path d="M7.5 16h.1m3.1 0h.1" />
+    </>
+  ),
   files: (
     <>
       <path d="M4 6.5A1.5 1.5 0 0 1 5.5 5h3.2l1.6 1.8h8.2A1.5 1.5 0 0 1 20 8.3v9.2a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17.5z" />

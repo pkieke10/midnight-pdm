@@ -6,13 +6,18 @@
 
 use anyhow::{Context, Result};
 use pdm_core::hash::is_blake3_hex;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Content-addressed chunk store.
 pub trait BlobStore: Send + Sync {
     /// Store `data` under its content `hash`; idempotent for existing blobs.
     fn put(&self, hash: &str, data: &[u8]) -> Result<()>;
+    /// Write once, reporting whether this call installed the encoding.
+    fn put_if_absent(&self, hash: &str, data: &[u8]) -> Result<bool> {
+        self.put(hash, data)?;
+        Ok(false)
+    }
     /// Read the stored bytes for `hash` (still encoded in its stored codec).
     fn get(&self, hash: &str) -> Result<Vec<u8>>;
     /// Whether a blob for `hash` exists.
@@ -21,27 +26,22 @@ pub trait BlobStore: Send + Sync {
 
 /// Write `data` to `path` via a sibling temp file + rename.
 /// Existing content-addressed files are treated as already written.
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+fn atomic_write(path: &Path, data: &[u8]) -> Result<bool> {
     if path.exists() {
-        return Ok(());
+        return Ok(false);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("blob");
-    let tmp = path.with_file_name(format!(".{name}.pdm-tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, data)?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            // Another writer may have won the race; content is identical.
-            if path.exists() {
-                Ok(())
-            } else {
-                Err(e.into())
-            }
-        }
+    let parent = path
+        .parent()
+        .context("storage object has no parent directory")?;
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".pdm-tmp-")
+        .tempfile_in(parent)?;
+    temp.write_all(data)?;
+    match temp.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -70,6 +70,10 @@ impl LocalBlobStore {
 
 impl BlobStore for LocalBlobStore {
     fn put(&self, hash: &str, data: &[u8]) -> Result<()> {
+        self.put_if_absent(hash, data).map(|_| ())
+    }
+
+    fn put_if_absent(&self, hash: &str, data: &[u8]) -> Result<bool> {
         if !is_blake3_hex(hash) {
             return Err(invalid_hash(hash));
         }
@@ -109,7 +113,7 @@ impl ManifestStore {
         if !is_blake3_hex(hash) {
             return Err(invalid_hash(hash));
         }
-        atomic_write(&self.path_for(hash), json)
+        atomic_write(&self.path_for(hash), json).map(|_| ())
     }
 
     /// Read a stored manifest; rejects malformed hash keys as `InvalidInput`.

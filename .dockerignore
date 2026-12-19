@@ -1,0 +1,9 @@
+.git
+target
+webui/node_modules
+webui/dist
+website/node_modules
+website/build
+website/.docusaurus
+pdm-data
+pdm-backups

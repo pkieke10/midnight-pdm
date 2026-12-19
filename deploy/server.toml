@@ -19,6 +19,9 @@ local_blobs_dir = "/var/lib/pdm-server/blobs"
 # [storage.s3]  # future
 # endpoint = "http://minio:9000"
 # bucket = "pdm-blobs"
+# Capacity warnings for the admin console
+warning_percent = 80
+critical_percent = 90
 
 [locks]
 default_lease_ttl_secs = 7200
@@ -28,5 +31,7 @@ allow_admin_force_unlock = true
 [backup]
 enabled = true
 interval_minutes = 60
+# Use independent mounted storage in production.
 destination_dir = "/mnt/backups/pdm"
 retain_snapshots = 168
+gc_grace_hours = 24

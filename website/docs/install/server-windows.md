@@ -49,7 +49,10 @@ enabled = true
 interval_minutes = 60
 destination_dir = "C:\\PDM\\backups"
 retain_snapshots = 168
+gc_grace_hours = 24
 ```
+
+For disk-failure protection, set the backup destination to a dedicated folder on a separate drive. See the [storage and backup guide](../storage-backups.md).
 
 Set `PDM_ADMIN_TOKEN` (and optionally `PDM_ADMIN_PASSWORD`) before first
 start.
@@ -89,6 +92,6 @@ Ubuntu guide — same REST API.
 | Database | `C:\PDM\data\pdm.db` |
 | Chunks | `C:\PDM\data\blobs\<aa>\<bb>\<hash>` |
 | Manifests | `C:\PDM\data\manifests\<hash>.json` |
-| Backups | `C:\PDM\backups\snapshot-<unix-ts>\` |
+| Backups | `C:\PDM\backups\backup-repository\` |
 | Binary | `C:\PDM\pdm-server.exe` |
 | Logs | Task Scheduler history / NSSM logs |

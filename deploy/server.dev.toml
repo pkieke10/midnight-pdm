@@ -1,5 +1,5 @@
 # Midnight PDM server — local development config
-# Everything stays inside ./pdm-data relative to wherever you launch from.
+# Data and backups use separate directories relative to wherever you launch from.
 
 [server]
 bind_addr = "0.0.0.0:8443"
@@ -12,6 +12,9 @@ sqlite_path = "./pdm-data/pdm.db"
 [storage]
 backend = "local"
 local_blobs_dir = "./pdm-data/blobs"
+# Capacity warnings for the admin console
+warning_percent = 80
+critical_percent = 90
 
 [locks]
 default_lease_ttl_secs = 7200
@@ -21,5 +24,7 @@ allow_admin_force_unlock = true
 [backup]
 enabled = false
 interval_minutes = 60
+# Use independent mounted storage in production.
 destination_dir = "./pdm-backups"
 retain_snapshots = 24
+gc_grace_hours = 24

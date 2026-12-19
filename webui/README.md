@@ -36,6 +36,7 @@ npm run dev        # vite dev server on :5173, proxies /api -> http://localhost:
   required reason.
 - **Users** (admin) — list/create users; the one-time API token shown after
   creation is displayed in a copyable box.
+- **Storage & Backups** (admin) — cached filesystem and vault statistics, snapshot status, backup creation, verification, and dry-run garbage collection. See the [storage and backup guide](../website/docs/storage-backups.md).
 - **Account** — profile, change password, generate session tokens.
 - **Live updates** — SSE (`/api/v1/changes/stream`) for the selected vault
   invalidates file/lock/version queries on `changed` events.
@@ -53,6 +54,6 @@ webui/
 │   ├── main.tsx / App.tsx / index.css
 │   ├── lib/                # api client, auth context, react-query hooks
 │   ├── components/ui/      # hand-written shadcn-style primitives
-│   └── pages/              # Login, Layout, Vaults, Files, Locks, Users, Account
+│   └── pages/              # Login, Layout, Vaults, Files, Locks, Users, Storage, Account
 └── dist/                   # build output (gitignored)
 ```

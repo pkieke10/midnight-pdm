@@ -12,7 +12,7 @@ use super::{err, is_admin, notify, writable_vault, AppState, AuthUser};
 /// Structural validation of a client-supplied manifest before it is stored.
 /// Keeps malformed hashes out of header values and verifies that chunks
 /// tile the declared file size exactly.
-fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
+pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if manifest.schema_version != 1 {
         return Err("unsupported schema_version".into());
     }

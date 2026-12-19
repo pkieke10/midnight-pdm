@@ -1,22 +1,26 @@
-use pdm_server::{api, backup, blobs, config, db};
+use clap::{Parser, Subcommand};
+use pdm_server::{api, backup::Repository, blobs, config, db, maintenance::Maintenance};
 
 use anyhow::Result;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,pdm_server=debug".into()),
         )
         .init();
 
-    let args: Vec<String> = std::env::args().collect();
-    let config_path = config_path_from_args(&args, std::env::var("PDM_CONFIG").ok());
-
-    let cfg = config::load(config_path.as_deref())?;
+    let cli = Cli::parse();
+    let config_path = cli.config.or_else(|| std::env::var("PDM_CONFIG").ok());
+    let cfg = Arc::new(config::load(config_path.as_deref())?);
+    if let Some(Command::Backup { action }) = cli.command {
+        return tokio::task::spawn_blocking(move || run_backup_command(&cfg, action)).await?;
+    }
     std::fs::create_dir_all(&cfg.data_dir)?;
 
     // SQLite (postgres driver is a documented future extension)
@@ -26,8 +30,7 @@ async fn main() -> Result<()> {
             cfg.db_driver
         );
     }
-    let db_path = cfg.resolved_sqlite_path();
-    let db = Arc::new(db::Db::open(&db_path)?);
+    let db = Arc::new(db::Db::open(&cfg.resolved_sqlite_path())?);
 
     // Bootstrap admin user on first run.
     if db.user_count()? == 0 {
@@ -75,7 +78,8 @@ async fn main() -> Result<()> {
         db,
         blobs,
         manifests,
-        config: Arc::new(cfg.clone()),
+        config: cfg.clone(),
+        maintenance: Maintenance::new(cfg.clone()),
         events,
         update_cache: Arc::new(std::sync::Mutex::new(None)),
         login_guard: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -97,19 +101,7 @@ async fn main() -> Result<()> {
         });
     }
 
-    if cfg.backup_enabled {
-        if let Some(dest) = cfg.backup_destination_dir.clone() {
-            backup::spawn_backup_loop(
-                cfg.data_dir.clone(),
-                db_path,
-                dest,
-                cfg.backup_interval_minutes,
-                cfg.retain_snapshots,
-            );
-        } else {
-            tracing::warn!("backup enabled but no destination_dir configured");
-        }
-    }
+    state.maintenance.start();
 
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
@@ -157,46 +149,90 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received");
 }
 
-/// Extract `--config <path>` / `-c <path>` from argv, falling back to
-/// `PDM_CONFIG`. A trailing flag without a value is ignored.
-fn config_path_from_args(args: &[String], env: Option<String>) -> Option<String> {
-    args.iter()
-        .position(|a| a == "--config" || a == "-c")
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-        .or(env)
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[arg(short, long, global = true)]
+    config: Option<String>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Manage offline-capable local backups
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupAction {
+    /// Create a snapshot and apply retention
+    Create,
+    /// List incremental and legacy snapshots
+    List,
+    /// Verify the database and every object in a snapshot
+    Verify { id: String },
+    /// Restore to a new directory
+    Restore {
+        id: String,
+        #[arg(long)]
+        destination: PathBuf,
+    },
+    /// Inspect unreferenced objects (use --apply to record grace and remove eligible objects)
+    Gc {
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+fn run_backup_command(cfg: &config::ServerConfig, action: BackupAction) -> Result<()> {
+    let repo = Repository::from_config(cfg)?;
+    let output = match action {
+        BackupAction::Create => serde_json::to_value(repo.create()?)?,
+        BackupAction::List => serde_json::to_value(repo.list()?)?,
+        BackupAction::Verify { id } => serde_json::to_value(repo.verify(&id)?)?,
+        BackupAction::Restore { id, destination } => {
+            repo.restore(&id, &destination)?;
+            serde_json::json!({ "id": id, "destination": destination })
+        }
+        BackupAction::Gc { dry_run, apply } => serde_json::to_value(repo.gc(dry_run || !apply)?)?,
+    };
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn args<const N: usize>(items: [&str; N]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
-    }
-
     #[test]
-    fn config_path_flag_variants() {
-        assert_eq!(
-            config_path_from_args(&args(["pdm-server", "--config", "/etc/pdm.toml"]), None),
-            Some("/etc/pdm.toml".into())
-        );
-        assert_eq!(
-            config_path_from_args(&args(["pdm-server", "-c", "a.toml"]), None),
-            Some("a.toml".into())
-        );
-    }
-
-    #[test]
-    fn config_path_env_fallback_and_missing_value() {
-        assert_eq!(
-            config_path_from_args(&args(["pdm-server"]), Some("/env.toml".into())),
-            Some("/env.toml".into())
-        );
-        assert_eq!(
-            config_path_from_args(&args(["pdm-server", "--config"]), Some("/env.toml".into())),
-            Some("/env.toml".into())
-        );
-        assert_eq!(config_path_from_args(&args(["pdm-server"]), None), None);
+    fn parses_config_flag_before_or_after_the_command() {
+        let start = Cli::try_parse_from(["pdm-server", "-c", "a.toml"]).unwrap();
+        assert_eq!(start.config.as_deref(), Some("a.toml"));
+        assert!(start.command.is_none());
+        let backup = Cli::try_parse_from([
+            "pdm-server",
+            "backup",
+            "gc",
+            "--dry-run",
+            "--config",
+            "b.toml",
+        ])
+        .unwrap();
+        assert_eq!(backup.config.as_deref(), Some("b.toml"));
+        assert!(matches!(
+            backup.command,
+            Some(Command::Backup {
+                action: BackupAction::Gc {
+                    dry_run: true,
+                    apply: false
+                }
+            })
+        ));
     }
 }
