@@ -453,6 +453,14 @@ impl PdmApp {
                     self.refresh_all();
                 }
                 UiMsg::Versions(v) => self.versions = v,
+                UiMsg::DeletionRequest { path, result } => {
+                    if self.ui.get_deletion_path().as_str() == path {
+                        self.ui.set_deletion_busy(false);
+                        let (message, pending) = result.unwrap_or_else(|error| (error, false));
+                        self.ui.set_deletion_message(message.into());
+                        self.ui.set_deletion_pending(pending);
+                    }
+                }
                 UiMsg::Authed { token } => {
                     self.wiz_token = token.clone();
                     // keep the UI field in sync so pull_inputs() doesn't
@@ -1242,6 +1250,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     wire!(on_extension_changed, extension_changed, i32);
     wire!(on_folder_jump, folder_jump, SharedString);
     wire!(on_inspector_action, inspector_action);
+    wire!(
+        on_open_deletion_request,
+        open_deletion_request,
+        SharedString
+    );
+    wire!(on_submit_deletion_request, submit_deletion_request);
     wire!(on_reset_confirmed, do_reset);
     {
         let app = app.clone();

@@ -7,7 +7,7 @@ use pdm_core::manifest::Manifest;
 use pdm_core::path::RelPath;
 
 use super::dto::{CommitManifestReq, CommitManifestResp};
-use super::{err, notify, resolve_vault, AppState, AuthUser};
+use super::{err, notify, require_writer, resolve_vault, AppState, AuthUser};
 
 /// Structural validation of a client-supplied manifest before it is stored.
 /// Keeps malformed hashes out of header values and verifies that chunks
@@ -52,6 +52,7 @@ pub async fn commit_manifest(
     auth: AuthUser,
     Json(req): Json<CommitManifestReq>,
 ) -> Result<Json<CommitManifestResp>, (StatusCode, String)> {
+    require_writer(&auth.0)?;
     let manifest: Manifest = serde_json::from_value(req.manifest)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     validate_manifest(&manifest).map_err(|e| (StatusCode::BAD_REQUEST, e))?;

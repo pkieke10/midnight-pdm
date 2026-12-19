@@ -70,6 +70,7 @@ export component MainWindow inherits Window {
     in-out property <bool> selection-can-unlock: false;
     in-out property <bool> selection-can-history: false;
     in-out property <bool> inspector-open: true;
+    private property <bool> compact-toolbar: root.inspector-open && root.width < 1400px;
     in-out property <int> inspector-tab: 0;
     in-out property <string> inspector-name: "Select a file";
     in-out property <string> inspector-extension: "FILE";
@@ -98,6 +99,10 @@ export component MainWindow inherits Window {
     in-out property <string> update-msg: "";
     in-out property <bool> update-downloading: false;
     in-out property <bool> show-reset-confirm: false;
+    in-out property <string> deletion-path: "";
+    in-out property <string> deletion-message: "";
+    in-out property <bool> deletion-busy: false;
+    in-out property <bool> deletion-pending: false;
 
     callback poll();
     callback do-sync();
@@ -131,6 +136,8 @@ export component MainWindow inherits Window {
     callback folder-jump(string);
     callback inspector-action();
     callback inspector-history(string);
+    callback open-deletion-request(string);
+    callback submit-deletion-request();
 
     Timer {
         interval: 50ms;
@@ -206,7 +213,7 @@ export component MainWindow inherits Window {
                         background: root.folder-label == "All Vault Files" ? Theme.row-selected : folder-root-hit.has-hover ? Theme.row-hover : transparent;
                         border-radius: 4px;
                         HorizontalLayout {
-                            padding-left: 8px; spacing: 8px;
+                            padding-left: 8px; padding-right: 8px; spacing: 8px;
                             Text { text: "▦"; color: Theme.secondary-dim; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
                             Text { text: "All Vault Files"; color: Theme.secondary; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
                             Text { text: "\{root.file-count}"; color: Theme.muted-bright; font-size: 11px; vertical-alignment: center; }
@@ -218,7 +225,7 @@ export component MainWindow inherits Window {
                         background: root.folder-label == folder ? Theme.row-selected : folder-hit.has-hover ? Theme.row-hover : transparent;
                         border-radius: 4px;
                         HorizontalLayout {
-                            padding-left: 8px; spacing: 8px;
+                            padding-left: 8px; padding-right: 8px; spacing: 8px;
                             Text { text: "▰"; color: Theme.secondary-dim; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
                             Text { text: folder; color: Theme.secondary; font-size: 11px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                             Text { text: "\{root.folder-counts[i]}"; color: Theme.muted-bright; font-size: 10px; vertical-alignment: center; }
@@ -245,6 +252,7 @@ export component MainWindow inherits Window {
                     Text { text: root.local-folder-name; color: Theme.muted-bright; font-size: 10px; overflow: elide; }
                     HorizontalLayout {
                         spacing: 7px;
+                        cross-axis-alignment: center;
                         WorkbenchButton { label: "Updates"; compact: true; clicked => { root.do-check-updates(); } }
                         WorkbenchButton { label: "Setup"; compact: true; clicked => { root.do-setup(); } }
                     }
@@ -260,6 +268,7 @@ export component MainWindow inherits Window {
                 height: 56px; background: Theme.chrome;
                 HorizontalLayout {
                     padding-left: 18px; padding-right: 16px; spacing: 9px;
+                    cross-axis-alignment: center;
                     Text { text: root.vault-name; color: Theme.muted-bright; font-size: 11px; vertical-alignment: center; }
                     Text { text: "/"; color: Theme.muted; vertical-alignment: center; }
                     Text { text: root.folder-label; color: Theme.text-bright; font-size: 14px; font-weight: 600; vertical-alignment: center; }
@@ -274,14 +283,17 @@ export component MainWindow inherits Window {
             Rectangle {
                 height: 48px; background: Theme.toolbar;
                 HorizontalLayout {
+                    x: 0; y: 0; width: 100%; height: 100%;
                     padding-left: 14px; padding-right: 14px; spacing: 8px;
+                    cross-axis-alignment: center;
                     LineEdit {
-                        width: 250px; height: 30px;
+                        min-width: 100px; preferred-width: root.compact-toolbar ? 160px : 250px;
+                        max-width: 250px; height: 30px;
                         text <=> root.filter-text;
                         placeholder-text: "⌕  filter paths…";
                     }
                     Rectangle { width: 1px; height: 22px; background: Theme.border; }
-                    for tab[i] in ["All", "My locks", "Team locks", "Modified", "Conflicts"] : Rectangle {
+                    for tab[i] in (root.compact-toolbar ? [] : ["All", "My locks", "Team locks", "Modified", "Conflicts"]) : Rectangle {
                         height: 28px;
                         width: i == 0 ? 48px : i == 1 ? 76px : i == 2 ? 82px : i == 3 ? 76px : 76px;
                         background: root.status-filter == i ? Theme.row-selected : tab-hit.has-hover ? Theme.row-hover : transparent;
@@ -289,8 +301,14 @@ export component MainWindow inherits Window {
                         Text { text: tab; color: root.status-filter == i ? Theme.accent : Theme.secondary-dim; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
                         tab-hit := TouchArea { mouse-cursor: pointer; clicked => { root.status-filter = i; root.view-changed(10 + i); } }
                     }
+                    if root.compact-toolbar : ComboBox {
+                        width: 116px; height: 30px;
+                        model: ["All", "My locks", "Team locks", "Modified", "Conflicts"];
+                        current-index: root.status-filter;
+                        selected => { root.view-changed(10 + self.current-index); }
+                    }
                     if root.extensions.length > 0 : ComboBox {
-                        width: 110px;
+                        width: 110px; height: 30px;
                         model: root.extensions;
                         current-index: root.display-extension-index;
                         selected => { root.extension-changed(self.current-index); }
@@ -373,6 +391,7 @@ export component MainWindow inherits Window {
                         if row.is-folder : Text { text: "\{row.version}"; color: Theme.muted-bright; font-size: 10px; width: 156px; horizontal-alignment: right; vertical-alignment: center; }
                         if !row.is-folder : HorizontalLayout {
                                 width: 156px; spacing: 4px;
+                                cross-axis-alignment: center;
                                 Rectangle { horizontal-stretch: 1; }
                                 if row.lock-kind == "available" : WorkbenchButton { label: "Lock"; compact: true; clicked => { root.row-lock(row.path); } }
                                 if row.lock-kind == "me" : WorkbenchButton { label: "Unlock"; compact: true; tone: ButtonTone.primary; clicked => { root.row-unlock(row.path); } }
@@ -408,12 +427,13 @@ export component MainWindow inherits Window {
                 Hairline { y: 0px; }
                 HorizontalLayout {
                     padding-left: 12px; padding-right: 12px; spacing: 7px;
+                    cross-axis-alignment: center;
                     WorkbenchButton { label: "Lock selected"; enabled: root.selection-can-lock; clicked => { root.do-lock(); } }
                     WorkbenchButton { label: "Unlock & Sync"; enabled: root.selection-can-unlock; clicked => { root.do-unlock(); } }
                     WorkbenchButton { label: "History"; enabled: root.selection-can-history; clicked => { root.do-history(); } }
                     WorkbenchButton { label: "Reset & Pull"; tone: ButtonTone.danger; clicked => { root.show-reset-confirm = true; } }
                     Rectangle { horizontal-stretch: 1; }
-                    Text { text: root.selected-count == 0 ? "No selection" : root.selected-count == 1 ? "selected: \{root.selected-path}" : "\{root.selected-count} selected"; color: Theme.muted-bright; font-size: 10px; width: 240px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                    Text { text: root.selected-count == 0 ? "No selection" : root.selected-count == 1 ? "selected: \{root.selected-path}" : "\{root.selected-count} selected"; color: Theme.muted-bright; font-size: 10px; min-width: 0px; preferred-width: 180px; max-width: 240px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
                 }
             }
         }
@@ -478,6 +498,10 @@ export component MainWindow inherits Window {
                         PropertyRow { label: "Sync state"; value: root.inspector-sync; value-color: root.inspector-sync-kind == "synced" ? Theme.green : root.inspector-sync-kind == "conflict" || root.inspector-sync-kind == "error" ? Theme.rose-text : root.inspector-sync-kind == "modified" || root.inspector-sync-kind == "syncing" ? Theme.sky-text : Theme.secondary; }
                         if root.inspector-device != "" : PropertyRow { label: "Device"; value: root.inspector-device; }
                         if root.inspector-expiry != "" : PropertyRow { label: "Lease"; value: root.inspector-expiry; mono: true; }
+                        if root.inspector-has-file && root.inspector-version != "v0" : WorkbenchButton {
+                            label: "Request deletion";
+                            clicked => { root.open-deletion-request(root.inspector-path); }
+                        }
                         if root.inspector-error != "" : Rectangle {
                             background: #211923; border-width: 1px; border-color: #4a2938; border-radius: 5px;
                             Text { text: root.inspector-error; color: Theme.rose-text; font-size: 11px; wrap: word-wrap; x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px; }
@@ -663,6 +687,32 @@ export component MainWindow inherits Window {
                     if root.update-tag == "" : WorkbenchButton { label: "Check again"; clicked => { root.do-check-updates(); } }
                     Rectangle { horizontal-stretch: 1; }
                     WorkbenchButton { label: "Close"; clicked => { root.upd-later(); } }
+                }
+            }
+        }
+    }
+
+    if root.deletion-path != "" : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%; background: #000000b3;
+        TouchArea { width: 100%; height: 100%; }
+        Rectangle {
+            width: 460px; height: 250px;
+            background: Theme.chrome; border-width: 1px; border-color: Theme.border-strong; border-radius: 10px;
+            VerticalLayout {
+                padding: 20px; spacing: 10px;
+                Text { text: "Request deletion"; color: Theme.text-bright; font-size: 16px; font-weight: 600; }
+                Text { text: root.deletion-path; color: Theme.secondary; font-size: 12px; overflow: elide; }
+                Text { text: "An administrator must approve the request before the shared file is deleted."; color: Theme.secondary; wrap: word-wrap; }
+                Text { text: root.deletion-message; color: Theme.text; wrap: word-wrap; vertical-stretch: 1; overflow: elide; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    WorkbenchButton { label: "Close"; enabled: !root.deletion-busy; clicked => { root.deletion-path = ""; } }
+                    WorkbenchButton {
+                        label: "Submit request"; tone: ButtonTone.primary;
+                        enabled: !root.deletion-busy && !root.deletion-pending;
+                        clicked => { root.submit-deletion-request(); }
+                    }
                 }
             }
         }

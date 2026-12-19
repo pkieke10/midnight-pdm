@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::Mutex;
 
+pub(crate) mod deletion_requests;
+
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
     id              TEXT PRIMARY KEY,
@@ -83,6 +85,20 @@ CREATE TABLE IF NOT EXISTS change_log (
     created_at          BIGINT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS deletion_requests (
+    id                  TEXT PRIMARY KEY,
+    vault_id            TEXT NOT NULL REFERENCES vaults(id),
+    rel_path            TEXT NOT NULL,
+    version             INTEGER NOT NULL,
+    requested_by        TEXT NOT NULL,
+    created_at          INTEGER NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+    decided_by          TEXT,
+    decided_at          INTEGER
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_deletion_request
+    ON deletion_requests(vault_id, rel_path, version, requested_by) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS idx_change_log_vault_seq ON change_log(vault_id, seq);
 CREATE INDEX IF NOT EXISTS idx_files_vault ON files(vault_id, is_deleted);
 "#;
@@ -494,17 +510,22 @@ impl Db {
     pub fn mark_deleted(&self, vault_id: &str, rel_path: &str) -> Result<()> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
-        tx.execute(
+        Self::record_delete(&tx, vault_id, rel_path)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn record_delete(conn: &Connection, vault_id: &str, rel_path: &str) -> Result<()> {
+        conn.execute(
             "INSERT INTO files (vault_id, rel_path, latest_version, latest_manifest, is_deleted, updated_at)
              VALUES (?1,?2,0,NULL,1,?3)
              ON CONFLICT(vault_id, rel_path) DO UPDATE SET is_deleted=1, updated_at=excluded.updated_at",
             params![vault_id, rel_path, now()],
         )?;
-        tx.execute(
+        conn.execute(
             "INSERT INTO change_log (vault_id, rel_path, event_type, payload_json, created_at) VALUES (?1,?2,'DELETE','{}',?3)",
             params![vault_id, rel_path, now()],
         )?;
-        tx.commit()?;
         Ok(())
     }
 

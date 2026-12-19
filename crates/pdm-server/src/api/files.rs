@@ -8,14 +8,20 @@ use pdm_core::manifest::Manifest;
 use serde::Deserialize;
 
 use super::dto::{ChangeDto, ChangesQuery, FileDto, ListFilesQuery, PathQuery, VersionDto};
-use super::{err, not_found, notify, require_writer, resolve_vault, AppState, AuthUser};
+use super::{can_delete_file, err, not_found, notify, resolve_vault, AppState, AuthUser};
 
 pub async fn delete_file(
     State(state): State<AppState>,
     auth: AuthUser,
     Query(q): Query<PathQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_writer(&auth.0)?;
+    if !can_delete_file(&auth.0) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "deletion permission required; submit a request at POST /api/v1/files/deletion-requests"
+                .into(),
+        ));
+    }
     let vault_id = resolve_vault(&state, &q.vault_id)?;
     state.db.mark_deleted(&vault_id, &q.path).map_err(err)?;
     notify(&state, &vault_id);

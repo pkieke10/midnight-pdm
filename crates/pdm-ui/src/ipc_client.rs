@@ -14,6 +14,10 @@ pub(crate) enum UiMsg {
     SyncSummary(SyncSummaryDto),
     Versions(Vec<VersionEntryDto>),
     OpResult(OperationResult),
+    DeletionRequest {
+        path: String,
+        result: Result<(String, bool), String>,
+    },
     /// Wizard: auth succeeded; carries the long-lived device token.
     Authed {
         token: String,
@@ -79,6 +83,9 @@ pub(crate) fn api_json(
     // Parse best-effort so non-JSON error bodies still surface the HTTP status.
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     if !status.is_success() {
+        if v.is_null() && !text.trim().is_empty() {
+            return Err(format!("HTTP {}: {}", status.as_u16(), text.trim()));
+        }
         return Err(api_error_message(status.as_u16(), &v));
     }
     if v.is_null() {

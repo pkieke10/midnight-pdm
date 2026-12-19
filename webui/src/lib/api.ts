@@ -54,6 +54,15 @@ export interface LockEntry {
   expires_at: number
 }
 
+export interface DeletionRequest {
+  id: string
+  rel_path: string
+  version: number
+  requested_by: string
+  created_at: number
+  status: 'pending' | 'approved' | 'rejected'
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken()
   const headers: Record<string, string> = {
@@ -77,6 +86,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     }
     throw new ApiError(res.status, msg)
   }
+  if (res.status === 204) return undefined as T
   const ct = res.headers.get('content-type') || ''
   if (ct.includes('application/json')) return (await res.json()) as T
   return (await res.text()) as unknown as T
@@ -125,6 +135,18 @@ export const api = {
     request<VersionEntry[]>(
       `/versions?vault_id=${encodeURIComponent(vaultId)}&path=${encodeURIComponent(path)}`
     ),
+  listDeletionRequests: (vaultId: string) =>
+    request<DeletionRequest[]>(`/files/deletion-requests?vault_id=${encodeURIComponent(vaultId)}`),
+  requestDeletion: (vaultId: string, path: string) =>
+    request<DeletionRequest>('/files/deletion-requests', {
+      method: 'POST',
+      body: JSON.stringify({ vault_id: vaultId, path }),
+    }),
+  reviewDeletion: (id: string, approve: boolean) =>
+    request<void>(`/files/deletion-requests/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify({ approve }),
+    }),
   listLocks: (vaultId: string) =>
     request<LockEntry[]>(`/locks?vault_id=${encodeURIComponent(vaultId)}`),
   forceUnlock: (vaultId: string, path: string, reason: string) =>

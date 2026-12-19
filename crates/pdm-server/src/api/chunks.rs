@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io::Read;
 
 use super::dto::{MissingChunksReq, MissingChunksResp};
-use super::{err, not_found, AppState, AuthUser};
+use super::{err, not_found, require_writer, AppState, AuthUser};
 
 /// Maximum wire/stored size of one chunk body.
 const MAX_CHUNK_BODY: usize = 64 * 1024 * 1024;
@@ -60,11 +60,12 @@ fn decode_body_limited(
 /// Query `codec=zstd|none` describes the wire/storage encoding of the body.
 pub async fn put_chunk(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     AxPath(hash): AxPath<String>,
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    require_writer(&auth.0)?;
     if !is_blake3_hex(&hash) {
         return Err((StatusCode::BAD_REQUEST, "invalid chunk hash".into()));
     }

@@ -45,6 +45,95 @@ pub(crate) fn validate_auth_inputs(
 }
 
 impl PdmApp {
+    pub(crate) fn open_deletion_request(&mut self, path: slint::SharedString) {
+        self.ui.set_deletion_path(path);
+        self.ui.set_deletion_pending(false);
+        self.load_or_submit_deletion_request(false);
+    }
+
+    pub(crate) fn submit_deletion_request(&mut self) {
+        if !self.ui.get_deletion_busy() && !self.ui.get_deletion_pending() {
+            self.load_or_submit_deletion_request(true);
+        }
+    }
+
+    fn load_or_submit_deletion_request(&mut self, submit: bool) {
+        let path = self.ui.get_deletion_path().to_string();
+        let server = server_base(&self.cfg.server_url);
+        let token = self.cfg.token.clone();
+        let vault = self.cfg.vault_id.clone();
+        let current_version = self
+            .statuses
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.version);
+        if path.is_empty() || server.is_empty() || token.is_empty() {
+            self.ui
+                .set_deletion_message("Configure a server and vault in Setup.".into());
+            return;
+        }
+        self.ui.set_deletion_busy(true);
+        self.ui.set_deletion_message(
+            if submit {
+                "Submitting request…"
+            } else {
+                "Checking request status…"
+            }
+            .into(),
+        );
+        spawn_http(self.inbox_tx.clone(), move || {
+            let result = (|| {
+                let endpoint = format!("{server}/api/v1/files/deletion-requests");
+                if submit {
+                    let request = api_json(
+                        "POST",
+                        &endpoint,
+                        Some(&token),
+                        Some(serde_json::json!({ "vault_id": vault, "path": path })),
+                    )?;
+                    let version = request["version"]
+                        .as_u64()
+                        .ok_or("Invalid deletion request response")?;
+                    return Ok((
+                        format!("Request for v{version} submitted and pending approval."),
+                        true,
+                    ));
+                }
+                let mut url = reqwest::Url::parse(&endpoint).map_err(|e| e.to_string())?;
+                url.query_pairs_mut().append_pair("vault_id", &vault);
+                let requests = api_json("GET", url.as_str(), Some(&token), None)?;
+                let requests = requests.as_array().ok_or("Invalid deletion request list")?;
+                let latest = requests
+                    .iter()
+                    .filter(|request| request["rel_path"].as_str() == Some(&path))
+                    .max_by_key(|request| {
+                        (
+                            request["version"].as_u64(),
+                            request["created_at"].as_i64(),
+                            request["status"].as_str() == Some("pending"),
+                        )
+                    });
+                let Some(request) = latest else {
+                    return Ok(("No deletion request for this file.".into(), false));
+                };
+                let version = request["version"]
+                    .as_u64()
+                    .ok_or("Invalid deletion request response")?;
+                let (status, pending) = match request["status"].as_str() {
+                    Some("pending") => ("pending approval", true),
+                    Some("approved") => ("approved", false),
+                    Some("rejected") => ("rejected", false),
+                    _ => return Err("Unknown deletion request status".into()),
+                };
+                Ok((
+                    format!("Request for v{version} is {status}."),
+                    pending && current_version == Some(version),
+                ))
+            })();
+            UiMsg::DeletionRequest { path, result }
+        });
+    }
+
     pub(crate) fn wizard_authenticate(&mut self) {
         if self.wiz_busy {
             return;

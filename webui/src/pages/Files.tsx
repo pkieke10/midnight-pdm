@@ -37,6 +37,7 @@ import {
   TableRow,
 } from '../components/ui/table'
 import { cn } from '../lib/utils'
+import { DeletionRequests } from './DeletionRequests'
 
 type SortKey = 'rel_path' | 'latest_version' | 'updated_at'
 
@@ -86,6 +87,7 @@ export default function FilesPage() {
   const [previewText, setPreviewText] = useState<string | null>(null)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [historyFile, setHistoryFile] = useState<FileEntry | null>(null)
+  const [deletionDialog, setDeletionDialog] = useState<{ vaultId: string; path: string | null } | null>(null)
 
   const searchRef = useRef<HTMLInputElement>(null)
   const previewReq = useRef(0)
@@ -109,6 +111,7 @@ export default function FilesPage() {
     setPreviewText(null)
     setPreviewError(null)
     setHistoryFile(null)
+    setDeletionDialog(null)
     setExpandedFolders(new Set(['']))
   }, [effectiveVault])
 
@@ -323,6 +326,9 @@ export default function FilesPage() {
           />
           Include deleted
         </label>
+        <Button variant="outline" onClick={() => setDeletionDialog({ vaultId: previewVault, path: null })}>
+          Deletion requests
+        </Button>
 
         <div className="ml-auto flex items-center gap-1.5 pl-1">
           <span className="text-xs tabular-nums text-muted-foreground" aria-live="polite">
@@ -515,6 +521,11 @@ export default function FilesPage() {
                               <Icon name="copy" className="text-muted-foreground" />
                               Copy path
                             </DropdownMenuItem>
+                            {!f.is_deleted && (
+                              <DropdownMenuItem onClick={() => setDeletionDialog({ vaultId: previewVault, path: f.rel_path })}>
+                                Request deletion
+                              </DropdownMenuItem>
+                            )}
                           </DropdownMenuContent>
                         </DropdownMenu>
                       </div>
@@ -529,6 +540,16 @@ export default function FilesPage() {
           </Table>
         )}
       </Card>
+
+      {deletionDialog?.vaultId === previewVault && (
+        <DeletionRequests
+          key={previewVault}
+          vaultId={previewVault}
+          isAdmin={isAdmin}
+          requestPath={deletionDialog.path}
+          onClose={() => setDeletionDialog(null)}
+        />
+      )}
 
       {/* Preview dialog */}
       <Dialog open={previewFile !== null} onOpenChange={(o) => !o && closePreview()}>

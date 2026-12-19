@@ -171,21 +171,6 @@ impl Daemon {
         }
     }
 
-    /// Download a specific version and write it into the vault as the current file.
-    pub async fn restore_version(&self, path: &str, version: u64) -> OperationResult {
-        let rel = match RelPath::new(path) {
-            Ok(r) => r,
-            Err(e) => return OperationResult::err(e.to_string()),
-        };
-        match self.client.manifest(path, version as i64).await {
-            Ok(manifest) => match self.apply_manifest(&rel, &manifest, version as i64).await {
-                Ok(()) => OperationResult::ok(format!("restored v{version}")),
-                Err(e) => OperationResult::err(e.to_string()),
-            },
-            Err(e) => OperationResult::err(e.to_string()),
-        }
-    }
-
     // ---------- IPC dispatch ----------
 
     pub async fn handle_request(&self, req: &Request) -> Response {

@@ -1457,3 +1457,204 @@ async fn unknown_vault_and_update_disabled() {
     let (s, _) = call(&app, Method::GET, "/api/v1/files?vault_id=main", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
+
+fn seed_readonly(app: &TestApp) -> &'static str {
+    let token = "readonly-token";
+    app.db
+        .create_user(
+            "readonly-id",
+            "viewer",
+            &api::token_hash(token),
+            "readonly",
+            None,
+        )
+        .unwrap();
+    token
+}
+
+#[tokio::test]
+async fn readonly_manifest_commit_is_forbidden_and_creates_no_version() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let readonly = seed_readonly(&app);
+    let content = b"existing chunk";
+    let hash = put_chunk_raw(&app, &admin, content).await;
+    let manifest = sample_manifest("main", "protected.step", content, &hash);
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(readonly),
+        Some(serde_json::json!({"manifest": manifest})),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(app
+        .db
+        .file_versions("vault-1", "protected.step")
+        .unwrap()
+        .is_empty());
+    assert!(app.db.list_files("vault-1", true).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn readonly_chunk_upload_is_forbidden_and_stores_no_chunk() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let readonly = seed_readonly(&app);
+    let content = b"new chunk";
+    let hash = blake3::hash(content).to_hex().to_string();
+
+    assert_eq!(
+        put_chunk_with_codec(&app, readonly, &hash, "none", content).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(app.db.get_chunk(&hash).unwrap().is_none());
+    let (status, _) = call_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chunks/{hash}"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn readonly_deletion_requires_admin_approval_of_current_version() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let readonly = seed_readonly(&app);
+    let path = "protected.step";
+    let requests = "/api/v1/files/deletion-requests";
+    let direct_delete = "/api/v1/files?vault_id=main&path=protected.step";
+    let new_request = serde_json::json!({"vault_id": "main", "path": path});
+    app.db
+        .commit_version(
+            "vault-1",
+            path,
+            "manifest-1",
+            0,
+            "hash",
+            "admin-id",
+            "test",
+            "",
+            "{}",
+        )
+        .unwrap();
+
+    let (status, _) = call(&app, Method::DELETE, direct_delete, Some(readonly), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, first) = call(
+        &app,
+        Method::POST,
+        requests,
+        Some(readonly),
+        Some(new_request.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(first["status"], "pending");
+    let first_decision = format!("{requests}/{}", first["id"].as_str().unwrap());
+
+    let (status, repeated) = call(
+        &app,
+        Method::POST,
+        requests,
+        Some(readonly),
+        Some(new_request.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(first["id"], repeated["id"]);
+
+    let (status, _) = call(&app, Method::DELETE, direct_delete, Some(readonly), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let approve = serde_json::json!({"approve": true});
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &first_decision,
+        Some(readonly),
+        Some(approve.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(app.db.list_files("vault-1", false).unwrap().len(), 1);
+
+    app.db
+        .commit_version(
+            "vault-1",
+            path,
+            "manifest-2",
+            0,
+            "hash",
+            "admin-id",
+            "test",
+            "",
+            "{}",
+        )
+        .unwrap();
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &first_decision,
+        Some(&admin),
+        Some(approve.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &first_decision,
+        Some(&admin),
+        Some(serde_json::json!({"approve": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(app.db.list_files("vault-1", false).unwrap().len(), 1);
+
+    let (status, current) = call(
+        &app,
+        Method::POST,
+        requests,
+        Some(readonly),
+        Some(new_request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(current["version"], 2);
+    let current_decision = format!("{requests}/{}", current["id"].as_str().unwrap());
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &current_decision,
+        Some(&admin),
+        Some(approve),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(app.db.list_files("vault-1", false).unwrap().is_empty());
+    assert_eq!(app.db.file_versions("vault-1", path).unwrap().len(), 2);
+
+    let (status, listed) = call(
+        &app,
+        Method::GET,
+        &format!("{requests}?vault_id=main"),
+        Some(readonly),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = listed.as_array().unwrap();
+    assert!(listed
+        .iter()
+        .any(|r| r["id"] == current["id"] && r["status"] == "approved"));
+    assert!(listed
+        .iter()
+        .any(|r| r["id"] == first["id"] && r["status"] == "rejected"));
+}

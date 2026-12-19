@@ -10,9 +10,11 @@ export component WorkbenchButton inherits Rectangle {
     in property <bool> compact: false;
     callback clicked();
 
-    preferred-width: compact ? 58px : 94px;
+    preferred-width: max(compact ? 42px : 72px, content.preferred-width);
     min-width: compact ? 42px : 72px;
     preferred-height: compact ? 25px : 30px;
+    max-height: self.preferred-height;
+    horizontal-stretch: 0;
     background: !root.enabled ? Theme.chrome
         : root.tone == ButtonTone.primary ? (hit.has-hover ? Theme.accent-hover : Theme.accent)
         : root.tone == ButtonTone.danger ? (hit.has-hover ? #35202b : #211923)
@@ -23,20 +25,20 @@ export component WorkbenchButton inherits Rectangle {
         : Theme.border;
     border-radius: 5px;
 
-    Text {
-        text: root.label;
-        color: !root.enabled ? Theme.muted
-            : root.tone == ButtonTone.primary ? Theme.ink
-            : root.tone == ButtonTone.danger ? Theme.rose-text : Theme.text;
-        font-size: 12px;
-        font-weight: root.tone == ButtonTone.primary ? 600 : 500;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        x: 4px;
-        y: 2px;
-        width: max(0px, parent.width - 8px);
-        height: max(0px, parent.height - 4px);
-        overflow: elide;
+    content := HorizontalLayout {
+        padding-left: root.compact ? 8px : 12px;
+        padding-right: root.compact ? 8px : 12px;
+        Text {
+            text: root.label;
+            color: !root.enabled ? Theme.muted
+                : root.tone == ButtonTone.primary ? Theme.ink
+                : root.tone == ButtonTone.danger ? Theme.rose-text : Theme.text;
+            font-size: 12px;
+            font-weight: root.tone == ButtonTone.primary ? 600 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
     }
     hit := TouchArea {
         enabled: root.enabled;

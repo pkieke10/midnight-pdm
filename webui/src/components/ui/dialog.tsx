@@ -37,8 +37,18 @@ export function DialogTrigger({ children, asChild }: { children: React.ReactNode
   return <span onClick={() => ctx.onOpenChange(true)}>{children}</span>
 }
 
-export function DialogContent({ className, children }: { className?: string; children: React.ReactNode }) {
+export function DialogContent({ className, children, labelledBy }: { className?: string; children: React.ReactNode; labelledBy?: string }) {
   const ctx = React.useContext(DialogContext)
+  const panel = React.useRef<HTMLDivElement>(null)
+  const open = ctx?.open
+  React.useEffect(() => {
+    if (!open) return
+    const previous = document.activeElement
+    panel.current?.focus()
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus()
+    }
+  }, [open])
   if (!ctx || !ctx.open) return null
   return createPortal(
     <div
@@ -48,10 +58,27 @@ export function DialogContent({ className, children }: { className?: string; chi
       }}
     >
       <div
+        ref={panel}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={labelledBy}
+        tabIndex={-1}
+        onKeyDown={(event) => {
+          if (event.key !== 'Tab') return
+          const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]',
+          )).filter((el) => el.getClientRects().length > 0)
+          const first = controls[0]
+          const last = controls[controls.length - 1]
+          const active = document.activeElement
+          if (!first || active === event.currentTarget || active === (event.shiftKey ? first : last)) {
+            event.preventDefault()
+            const next = event.shiftKey ? last : first
+            next?.focus()
+          }
+        }}
         className={cn(
-          'relative max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-xl border border-input bg-popover text-popover-foreground shadow-overlay scrollbar-subtle',
+          'relative max-h-[88vh] w-full max-w-lg overflow-y-auto rounded-xl border border-input bg-popover text-popover-foreground shadow-overlay outline-none scrollbar-subtle',
           className
         )}
       >
@@ -78,9 +105,9 @@ export function DialogFooter({ className, children }: { className?: string; chil
   return <div className={cn('flex flex-wrap justify-end gap-2 p-6 pt-2', className)}>{children}</div>
 }
 
-export function DialogTitle({ className, children }: { className?: string; children: React.ReactNode }) {
+export function DialogTitle({ className, children, id }: { className?: string; children: React.ReactNode; id?: string }) {
   return (
-    <div className={cn('text-base font-semibold leading-none tracking-tight', className)}>
+    <div id={id} className={cn('text-base font-semibold leading-tight tracking-tight', className)}>
       {children}
     </div>
   )

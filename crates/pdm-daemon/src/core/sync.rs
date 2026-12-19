@@ -3,6 +3,11 @@
 
 use super::*;
 
+enum ManifestApplyOutcome {
+    Applied,
+    ConflictPreserved(RelPath),
+}
+
 fn discover_files(
     root: &Path,
     scan_root: &Path,
@@ -66,13 +71,16 @@ impl Daemon {
                     if f.synced_version == version
                         && version > 0
                         && hash_matches
-                        && self.fs_path(&rel).exists()
+                        && self.fs_path(&rel).is_file()
                     {
                         return Ok(());
                     }
                 }
                 let manifest = self.client.manifest(rel.as_str(), version).await?;
-                self.apply_manifest(&rel, &manifest, version).await
+                // A preserved conflict is handled locally. Keep replaying
+                // subsequent changes instead of retrying the same conflict.
+                self.apply_manifest(&rel, &manifest, version).await?;
+                Ok(())
             }
             "DELETE" => self.apply_delete(&rel).await,
             "LOCK_ACQUIRED" | "LOCK_RELEASED" => self
@@ -83,12 +91,43 @@ impl Daemon {
         }
     }
 
-    pub(crate) async fn apply_manifest(
+    /// Download a specific version and write it into the vault as the current file.
+    pub async fn restore_version(&self, path: &str, version: u64) -> OperationResult {
+        let rel = match RelPath::new(path) {
+            Ok(r) => r,
+            Err(e) => return OperationResult::err(e.to_string()),
+        };
+        let Ok(version) = i64::try_from(version) else {
+            return OperationResult::err("version number is out of range");
+        };
+        let manifest = match self.client.manifest(rel.as_str(), version).await {
+            Ok(manifest) => manifest,
+            Err(e) => return OperationResult::err(e.to_string()),
+        };
+        self.restore_manifest(&rel, &manifest, version).await
+    }
+
+    async fn restore_manifest(
         &self,
         rel: &RelPath,
         manifest: &Manifest,
         version: i64,
-    ) -> Result<()> {
+    ) -> OperationResult {
+        match self.apply_manifest(rel, manifest, version).await {
+            Ok(ManifestApplyOutcome::Applied) => OperationResult::ok(format!("restored v{version}")),
+            Ok(ManifestApplyOutcome::ConflictPreserved(copy)) => OperationResult::err(format!(
+                "could not restore v{version} because {rel} has local edits. Conflict copy saved at {copy}"
+            )),
+            Err(e) => OperationResult::err(e.to_string()),
+        }
+    }
+
+    async fn apply_manifest(
+        &self,
+        rel: &RelPath,
+        manifest: &Manifest,
+        version: i64,
+    ) -> Result<ManifestApplyOutcome> {
         let fs = self.fs_path(rel);
         let existing = self.state.get_file(rel.as_str())?;
 
@@ -114,7 +153,7 @@ impl Daemon {
                         Some("local edits preserved as conflict copy"),
                     )?;
                     tracing::warn!(path = %rel, conflict = %conflict_rel, "remote update conflicts with local edits");
-                    return Ok(());
+                    return Ok(ManifestApplyOutcome::ConflictPreserved(conflict_rel));
                 }
             }
         }
@@ -122,9 +161,14 @@ impl Daemon {
         // If local content already matches this manifest, just refresh
         // bookkeeping — don't rewrite the file (avoids watcher echo loops).
         if let Some(f) = &existing {
-            if f.local_hash.as_deref() == Some(manifest.file_hash.as_str())
+            if fs.is_file()
+                && f.local_hash.as_deref() == Some(manifest.file_hash.as_str())
                 && f.synced_version == version
             {
+                // The watcher may not have recorded a recent local edit.
+                if file_hash(&fs)? != manifest.file_hash {
+                    anyhow::bail!("local contents changed since the last sync for {rel}");
+                }
                 let mh = manifest.manifest_hash()?;
                 let mtime_ns = std::fs::metadata(&fs)
                     .ok()
@@ -140,7 +184,7 @@ impl Daemon {
                     manifest.file_size as i64,
                     mtime_ns,
                 )?;
-                return Ok(());
+                return Ok(ManifestApplyOutcome::Applied);
             }
         }
 
@@ -207,13 +251,16 @@ impl Daemon {
             enforce_readonly(&fs, true)?;
         }
         tracing::info!(path = %rel, version, "applied remote version");
-        Ok(())
+        Ok(ManifestApplyOutcome::Applied)
     }
 
     pub(crate) async fn apply_delete(&self, rel: &RelPath) -> Result<()> {
         let fs = self.fs_path(rel);
         let existing = self.state.get_file(rel.as_str())?;
-        if fs.exists() {
+        if fs
+            .try_exists()
+            .with_context(|| format!("checking {}", fs.display()))?
+        {
             if let Some(f) = &existing {
                 let dirty = f.sync_state == "LOCAL_MODIFIED" || f.sync_state == "CONFLICT";
                 if dirty {
@@ -232,7 +279,11 @@ impl Daemon {
                 }
             }
             set_writable(&fs, true)?;
-            let _ = std::fs::remove_file(&fs);
+            match std::fs::remove_file(&fs) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {}", fs.display())),
+            }
         }
         self.state.delete_file_row(rel.as_str())?;
         Ok(())
@@ -476,8 +527,121 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
-    use super::discover_files;
+    use super::*;
     use pdm_core::ignore::IgnoreMatcher;
+
+    fn test_daemon(root: &Path) -> Daemon {
+        let config_path = root.join("client.toml");
+        let mut config = ClientConfig::load(&config_path).unwrap();
+        config.server_url = "http://127.0.0.1:1".into();
+        config.vault_path = root.join("vault");
+        Daemon::new(config, root, config_path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn apply_manifest_recreates_missing_file_with_matching_tracking_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let daemon = test_daemon(temp.path());
+        let rel = RelPath::new("empty.txt").unwrap();
+        let manifest = empty_manifest(&daemon, &rel);
+        daemon
+            .state
+            .mark_synced(
+                rel.as_str(),
+                1,
+                &manifest.manifest_hash().unwrap(),
+                &manifest.file_hash,
+                0,
+                0,
+            )
+            .unwrap();
+
+        daemon.apply_manifest(&rel, &manifest, 1).await.unwrap();
+
+        assert_eq!(std::fs::read(daemon.fs_path(&rel)).unwrap(), b"");
+    }
+
+    fn empty_manifest(daemon: &Daemon, rel: &RelPath) -> Manifest {
+        Manifest {
+            schema_version: 1,
+            vault_id: daemon.cfg.vault_id.clone(),
+            rel_path: rel.as_str().into(),
+            version: 1,
+            parent_manifest_hash: String::new(),
+            file_hash: blake3_hex(b""),
+            file_size: 0,
+            chunker: ChunkerInfo {
+                algorithm: "fastcdc-v2020".into(),
+                min_bytes: 256 * 1024,
+                avg_bytes: 1024 * 1024,
+                max_bytes: 4 * 1024 * 1024,
+            },
+            chunks: vec![],
+            author: "test".into(),
+            device_id: "test".into(),
+            timestamp_unix: 0,
+            comment: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_reports_conflict_until_requested_version_is_installed() {
+        let temp = tempfile::tempdir().unwrap();
+        let daemon = test_daemon(temp.path());
+        let rel = RelPath::new("model.step").unwrap();
+        let path = daemon.fs_path(&rel);
+        let manifest = empty_manifest(&daemon, &rel);
+        let edits = b"local edits";
+        std::fs::write(&path, edits).unwrap();
+        daemon
+            .state
+            .set_local_modified(rel.as_str(), &blake3_hex(edits), edits.len() as i64, 0)
+            .unwrap();
+
+        let conflict = daemon.restore_manifest(&rel, &manifest, 1).await;
+        assert!(!conflict.ok);
+        assert!(conflict.message.contains("Conflict copy saved at"));
+        let copy = std::fs::read_dir(daemon.vault_path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| entry != &path)
+            .unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), edits);
+        assert_eq!(std::fs::read(&path).unwrap(), edits);
+
+        std::fs::remove_file(&path).unwrap();
+        let restored = daemon.restore_manifest(&rel, &manifest, 1).await;
+        assert!(restored.ok, "{}", restored.message);
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+
+        // The tracking row still says v1, but the watcher hasn't seen this edit.
+        std::fs::write(&path, edits).unwrap();
+        let stale = daemon.restore_manifest(&rel, &manifest, 1).await;
+        assert!(!stale.ok);
+        assert_eq!(std::fs::read(&path).unwrap(), edits);
+    }
+
+    #[tokio::test]
+    async fn remote_delete_keeps_tracking_row_until_local_removal_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let daemon = test_daemon(temp.path());
+        let rel = RelPath::new("model.step").unwrap();
+        let path = daemon.fs_path(&rel);
+        std::fs::create_dir(&path).unwrap();
+        daemon
+            .state
+            .mark_synced(rel.as_str(), 1, "manifest", "hash", 0, 0)
+            .unwrap();
+
+        assert!(daemon.apply_delete(&rel).await.is_err());
+        assert!(daemon.state.get_file(rel.as_str()).unwrap().is_some());
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"local file").unwrap();
+        daemon.apply_delete(&rel).await.unwrap();
+        assert!(!path.exists());
+        assert!(daemon.state.get_file(rel.as_str()).unwrap().is_none());
+    }
 
     #[test]
     fn discovering_new_directory_finds_nested_files_and_honors_ignores() {

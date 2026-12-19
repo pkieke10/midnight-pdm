@@ -181,11 +181,11 @@ async fn main() -> Result<()> {
                 print_json(&v)?;
             }
         }
-        Cmd::Restore { path, version } => {
-            if let Response::OperationResult(r) = req(Request::RestoreVersion { path, version })? {
-                println!("{}: {}", if r.ok { "ok" } else { "failed" }, r.message);
-            }
-        }
+        Cmd::Restore { path, version } => match req(Request::RestoreVersion { path, version })? {
+            Response::OperationResult(r) if r.ok => println!("ok: {}", r.message),
+            Response::OperationResult(r) => anyhow::bail!("{}", r.message),
+            _ => anyhow::bail!("unexpected response to restore request"),
+        },
         Cmd::Setup { .. } | Cmd::Socket | Cmd::Reload => unreachable!(),
     }
     Ok(())

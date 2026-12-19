@@ -57,6 +57,26 @@ version, text preview, history), Locks (incl. admin force-unlock), Users
 (admin create + one-time tokens), Account (password & session tokens).
 Live-updates over SSE.
 
+## Shared file deletion requests
+
+Admins and members can delete shared files directly. To request deletion,
+open a file's action menu in the web UI or select a synced file in the desktop
+inspector and choose **Request deletion**. Use **Files → Deletion requests**
+in the web UI to track requests. Admins can approve or reject requests there.
+
+For scripts, use the self-hosted API with an authenticated bearer token and
+a vault-relative path.
+
+| Action | API request |
+|---|---|
+| Request deletion | `POST /api/v1/files/deletion-requests` with `{"vault_id":"main","path":"Parts/Bracket.step"}` |
+| Check requests | `GET /api/v1/files/deletion-requests?vault_id=main`. Admins see all requests for the vault. Other users see their own. |
+| Review a request | An admin sends `POST /api/v1/files/deletion-requests/{id}` with `{"approve":true}` to approve or `{"approve":false}` to reject. |
+
+Approval deletes the shared file and retains its version history. If a newer
+version is committed while the request is pending, approval returns HTTP 409
+and the requester can submit a new request for the current version.
+
 ## CLI reference
 
 ```bash

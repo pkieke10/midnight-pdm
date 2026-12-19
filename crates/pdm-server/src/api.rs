@@ -99,11 +99,14 @@ fn is_admin(u: &User) -> bool {
 
 /// Reject read-only users from mutating endpoints.
 fn require_writer(user: &User) -> Result<(), (StatusCode, String)> {
-    if user.role == "readonly" {
-        Err((StatusCode::FORBIDDEN, "readonly user".into()))
-    } else {
-        Ok(())
+    match user.role.as_str() {
+        "admin" | "member" => Ok(()),
+        _ => Err((StatusCode::FORBIDDEN, "write permission required".into())),
     }
+}
+
+fn can_delete_file(user: &User) -> bool {
+    matches!(user.role.as_str(), "admin" | "member")
 }
 
 fn err(e: anyhow::Error) -> (StatusCode, String) {
@@ -194,6 +197,7 @@ mod tests {
 // ---------- submodules ----------
 pub(crate) mod auth;
 pub(crate) mod chunks;
+mod deletion_requests;
 pub(crate) mod dto;
 pub(crate) mod files;
 pub(crate) mod locks;
@@ -237,6 +241,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/files",
             get(files::list_files).delete(files::delete_file),
+        )
+        .route(
+            "/api/v1/files/deletion-requests",
+            get(deletion_requests::list).post(deletion_requests::submit),
+        )
+        .route(
+            "/api/v1/files/deletion-requests/{id}",
+            post(deletion_requests::decide),
         )
         .route("/api/v1/files/download", get(files::download_file))
         .route("/api/v1/files/preview", get(files::preview_file))
