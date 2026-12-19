@@ -17,6 +17,8 @@ export function DeletionRequests({
   onClose: () => void
 }) {
   const titleId = useId()
+  const reasonId = useId()
+  const [reason, setReason] = useState('')
   const [review, setReview] = useState<{ request: DeletionRequest; approve: boolean } | null>(null)
   const queryClient = useQueryClient()
   const queryKey = ['deletion-requests', vaultId]
@@ -31,7 +33,8 @@ export function DeletionRequests({
     enabled: isAdmin && requestPath === null,
   })
   const submit = useMutation({
-    mutationFn: (path: string) => api.requestDeletion(vaultId, path),
+    mutationFn: ({ path, reason }: { path: string; reason: string }) =>
+      api.requestDeletion(vaultId, path, reason),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey })
       toast.success('Deletion request submitted')
@@ -91,6 +94,9 @@ export function DeletionRequests({
                         Requested by {users.data?.find((user) => user.id === request.requested_by)?.username ?? request.requested_by}
                       </p>
                     )}
+                    {request.reason && (
+                      <p className="mt-1 whitespace-pre-wrap break-words text-sm">{request.reason}</p>
+                    )}
                   </div>
                   {isAdmin && request.status === 'pending' && (
                     <div className="flex flex-wrap gap-2">
@@ -102,6 +108,25 @@ export function DeletionRequests({
               ))}
             </ul>
           )}
+          {requestPath !== null && (
+            <div className="space-y-1">
+              <label htmlFor={reasonId} className="text-sm font-medium">Reason (optional)</label>
+              <textarea
+                id={reasonId}
+                className="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm"
+                rows={3}
+                value={reason}
+                disabled={busy}
+                onChange={(event) => setReason(event.target.value)}
+              />
+            </div>
+          )}
+          {review?.request.reason && (
+            <div className="space-y-1 text-sm">
+              <p className="font-medium">Reason</p>
+              <p className="whitespace-pre-wrap break-words">{review.request.reason}</p>
+            </div>
+          )}
           {error && <p role="alert" className="break-words text-sm text-red-300">{error.message}</p>}
         </div>
         <DialogFooter className="pt-4">
@@ -111,7 +136,7 @@ export function DeletionRequests({
             <Button variant="outline" disabled={busy} onClick={onClose}>{requestPath !== null ? 'Cancel' : 'Close'}</Button>
           )}
           {requestPath !== null && (
-            <Button disabled={busy} onClick={() => submit.mutate(requestPath)}>
+            <Button disabled={busy} onClick={() => submit.mutate({ path: requestPath, reason })}>
               {busy ? 'Submitting…' : 'Submit request'}
             </Button>
           )}

@@ -4,7 +4,8 @@
 
 ```bash
 cargo build --workspace          # all Rust crates (Linux)
-cargo test --workspace           # unit + integration tests (pdm-core CAS/CDC tests)
+pdm_test_runtime=$(mktemp -d /tmp/pdm-tests.XXXXXX)
+XDG_RUNTIME_DIR="$pdm_test_runtime" cargo test --workspace  # isolates Linux IPC tests
 cd dolphin-plugin && cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON && cmake --build build
 ```
 
@@ -28,6 +29,9 @@ pdm-cli setup --server http://127.0.0.1:8443 --token tok --username admin --vaul
 
 ## Gotchas learned
 
+- The Slint desktop app pushes its initial model before the first poll. Rust
+  owns Setup visibility through the one-way `show-wizard` property. The poll
+  reads editable fields from Slint, while callbacks open and close Setup.
 - `state.rs` local_files writes MUST upsert (INSERT..ON CONFLICT) — files
   first seen via commit have no watcher row; UPDATE-only silently drops them
   and causes infinite recommit loops.
@@ -70,3 +74,7 @@ pdm-cli setup --server http://127.0.0.1:8443 --token tok --username admin --vaul
 - New API endpoints: `GET /api/v1/files/download` (streamed CAS assembly,
   any version) and `GET /api/v1/files/preview` (text ≤1 MiB). SSE auth also
   accepts `?token=` for EventSource.
+- Desktop and web clients can submit an optional `reason` with
+  `POST /api/v1/files/deletion-requests`. The server trims it and stores
+  a nullable value in SQLite. Existing requests are preserved on upgrade.
+  The web review dialog displays the saved reason before approval or rejection.

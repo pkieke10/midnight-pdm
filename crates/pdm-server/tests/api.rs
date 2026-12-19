@@ -1590,6 +1590,7 @@ async fn readonly_deletion_requires_admin_approval_of_current_version() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(first["status"], "pending");
+    assert!(first["reason"].is_null());
     let first_decision = format!("{requests}/{}", first["id"].as_str().unwrap());
 
     let (status, repeated) = call(
@@ -1655,11 +1656,27 @@ async fn readonly_deletion_requires_admin_approval_of_current_version() {
         Method::POST,
         requests,
         Some(readonly),
-        Some(new_request),
+        Some(serde_json::json!({
+            "vault_id": "main",
+            "path": path,
+            "reason": "  Superseded by the released drawing.  ",
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(current["version"], 2);
+    assert_eq!(current["reason"], "Superseded by the released drawing.");
+    let (status, pending) = call(
+        &app,
+        Method::GET,
+        &format!("{requests}?vault_id=main"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(pending.as_array().unwrap().iter().any(|r| r == &current));
+
     let current_decision = format!("{requests}/{}", current["id"].as_str().unwrap());
     let (status, _) = call(
         &app,
@@ -1683,9 +1700,9 @@ async fn readonly_deletion_requires_admin_approval_of_current_version() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let listed = listed.as_array().unwrap();
-    assert!(listed
-        .iter()
-        .any(|r| r["id"] == current["id"] && r["status"] == "approved"));
+    assert!(listed.iter().any(|r| r["id"] == current["id"]
+        && r["status"] == "approved"
+        && r["reason"] == current["reason"]));
     assert!(listed
         .iter()
         .any(|r| r["id"] == first["id"] && r["status"] == "rejected"));

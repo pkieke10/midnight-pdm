@@ -369,6 +369,7 @@ impl PdmApp {
             dirty: true,
         };
         app.refresh_all();
+        app.sync_ui();
         app
     }
 
@@ -683,7 +684,6 @@ impl PdmApp {
         self.inspector_open = self.ui.get_inspector_open();
         self.inspector_tab = self.ui.get_inspector_tab();
         self.show_reset_confirm = self.ui.get_show_reset_confirm();
-        self.show_wizard = self.ui.get_show_wizard();
     }
 
     /// Push all visible state into the Slint model.

@@ -47,6 +47,7 @@ pub(crate) fn validate_auth_inputs(
 impl PdmApp {
     pub(crate) fn open_deletion_request(&mut self, path: slint::SharedString) {
         self.ui.set_deletion_path(path);
+        self.ui.set_deletion_reason("".into());
         self.ui.set_deletion_pending(false);
         self.load_or_submit_deletion_request(false);
     }
@@ -59,6 +60,8 @@ impl PdmApp {
 
     fn load_or_submit_deletion_request(&mut self, submit: bool) {
         let path = self.ui.get_deletion_path().to_string();
+        let reason = self.ui.get_deletion_reason();
+        let reason = reason.trim().to_owned();
         let server = server_base(&self.cfg.server_url);
         let token = self.cfg.token.clone();
         let vault = self.cfg.vault_id.clone();
@@ -89,7 +92,9 @@ impl PdmApp {
                         "POST",
                         &endpoint,
                         Some(&token),
-                        Some(serde_json::json!({ "vault_id": vault, "path": path })),
+                        Some(
+                            serde_json::json!({ "vault_id": vault, "path": path, "reason": reason }),
+                        ),
                     )?;
                     let version = request["version"]
                         .as_u64()

@@ -67,6 +67,7 @@ export interface DeletionRequest {
   requested_by: string
   created_at: number
   status: 'pending' | 'approved' | 'rejected'
+  reason?: string | null
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -159,10 +160,10 @@ export const api = {
     ),
   listDeletionRequests: (vaultId: string) =>
     request<DeletionRequest[]>(`/files/deletion-requests?vault_id=${encodeURIComponent(vaultId)}`),
-  requestDeletion: (vaultId: string, path: string) =>
+  requestDeletion: (vaultId: string, path: string, reason: string) =>
     request<DeletionRequest>('/files/deletion-requests', {
       method: 'POST',
-      body: JSON.stringify({ vault_id: vaultId, path }),
+      body: JSON.stringify({ vault_id: vaultId, path, reason }),
     }),
   reviewDeletion: (id: string, approve: boolean) =>
     request<void>(`/files/deletion-requests/${encodeURIComponent(id)}`, {

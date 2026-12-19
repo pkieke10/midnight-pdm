@@ -121,7 +121,8 @@ CREATE TABLE IF NOT EXISTS deletion_requests (
     created_at          INTEGER NOT NULL,
     status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
     decided_by          TEXT,
-    decided_at          INTEGER
+    decided_at          INTEGER,
+    reason              TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_deletion_request
@@ -245,6 +246,13 @@ impl Db {
             .any(|c| c.map(|n| n == "password_hash").unwrap_or(false));
         if !has_pw {
             conn.execute_batch("ALTER TABLE users ADD COLUMN password_hash TEXT;")?;
+        }
+        let has_reason = conn
+            .prepare("PRAGMA table_info(deletion_requests)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .any(|column| column.is_ok_and(|name| name == "reason"));
+        if !has_reason {
+            conn.execute("ALTER TABLE deletion_requests ADD COLUMN reason TEXT", [])?;
         }
         permissions::migrate_memberships(&conn)?;
         Ok(Self {

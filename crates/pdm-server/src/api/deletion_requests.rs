@@ -4,20 +4,31 @@ use axum::Json;
 use pdm_core::path::RelPath;
 use serde::Deserialize;
 
-use super::dto::PathQuery;
 use super::{err, is_admin, not_found, notify, readable_vault, AppState, AuthUser};
 use crate::db::deletion_requests::{DeletionDecision, DeletionRequest};
+
+#[derive(Deserialize)]
+pub(super) struct SubmitRequest {
+    vault_id: String,
+    path: String,
+    reason: Option<String>,
+}
 
 pub(super) async fn submit(
     State(state): State<AppState>,
     auth: AuthUser,
-    Json(req): Json<PathQuery>,
+    Json(req): Json<SubmitRequest>,
 ) -> Result<(StatusCode, Json<DeletionRequest>), (StatusCode, String)> {
     let vault_id = readable_vault(&state, &auth.0, &req.vault_id)?;
     let path = RelPath::new(&req.path).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let request = state
         .db
-        .request_deletion(&vault_id, path.as_str(), &auth.0.id)
+        .request_deletion(&vault_id, path.as_str(), &auth.0.id, reason)
         .map_err(err)?
         .ok_or_else(|| not_found("file not found"))?;
     Ok((StatusCode::ACCEPTED, Json(request)))

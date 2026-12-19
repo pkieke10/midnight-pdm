@@ -58,7 +58,7 @@ export component MainWindow inherits Window {
     in-out property <[VersionRow]> versions: [];
     in-out property <string> history-title: "";
     in-out property <bool> show-history-modal: false;
-    in-out property <bool> show-wizard: false;
+    in property <bool> show-wizard: false;
     in-out property <bool> wiz-authed: false;
     in-out property <bool> wiz-busy: false;
     in-out property <[string]> vault-names: [];
@@ -100,6 +100,7 @@ export component MainWindow inherits Window {
     in-out property <bool> update-downloading: false;
     in-out property <bool> show-reset-confirm: false;
     in-out property <string> deletion-path: "";
+    in-out property <string> deletion-reason: "";
     in-out property <string> deletion-message: "";
     in-out property <bool> deletion-busy: false;
     in-out property <bool> deletion-pending: false;
@@ -718,13 +719,17 @@ export component MainWindow inherits Window {
         x: 0; y: 0; width: 100%; height: 100%; background: #000000b3;
         TouchArea { width: 100%; height: 100%; }
         Rectangle {
-            width: 460px; height: 250px;
+            width: 460px; height: 300px;
             background: Theme.chrome; border-width: 1px; border-color: Theme.border-strong; border-radius: 10px;
             VerticalLayout {
                 padding: 20px; spacing: 10px;
                 Text { text: "Request deletion"; color: Theme.text-bright; font-size: 16px; font-weight: 600; }
                 Text { text: root.deletion-path; color: Theme.secondary; font-size: 12px; overflow: elide; }
                 Text { text: "An administrator must approve the request before the shared file is deleted."; color: Theme.secondary; wrap: word-wrap; }
+                if !root.deletion-pending : SetupField {
+                    label: "Reason (optional)";
+                    text <=> root.deletion-reason;
+                }
                 Text { text: root.deletion-message; color: Theme.text; wrap: word-wrap; vertical-stretch: 1; overflow: elide; }
                 HorizontalLayout {
                     spacing: 8px;

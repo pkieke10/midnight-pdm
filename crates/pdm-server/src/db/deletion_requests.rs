@@ -4,7 +4,7 @@ use rusqlite::{params, OptionalExtension, Row};
 use serde::Serialize;
 
 const COLUMNS: &str =
-    "id, vault_id, rel_path, version, requested_by, created_at, status, decided_by, decided_at";
+    "id, vault_id, rel_path, version, requested_by, created_at, status, decided_by, decided_at, reason";
 
 #[derive(Serialize)]
 pub(crate) struct DeletionRequest {
@@ -17,6 +17,7 @@ pub(crate) struct DeletionRequest {
     status: String,
     decided_by: Option<String>,
     decided_at: Option<i64>,
+    reason: Option<String>,
 }
 
 impl DeletionRequest {
@@ -31,6 +32,7 @@ impl DeletionRequest {
             status: row.get(6)?,
             decided_by: row.get(7)?,
             decided_at: row.get(8)?,
+            reason: row.get(9)?,
         })
     }
 }
@@ -49,16 +51,17 @@ impl Db {
         vault_id: &str,
         path: &str,
         user_id: &str,
+        reason: Option<&str>,
     ) -> Result<Option<DeletionRequest>> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         let id = uuid::Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO deletion_requests (id, vault_id, rel_path, version, requested_by, created_at)
-             SELECT ?1, vault_id, rel_path, latest_version, ?4, ?5 FROM files
+            "INSERT INTO deletion_requests (id, vault_id, rel_path, version, requested_by, created_at, reason)
+             SELECT ?1, vault_id, rel_path, latest_version, ?4, ?5, ?6 FROM files
              WHERE vault_id=?2 AND rel_path=?3 AND is_deleted=0
              ON CONFLICT (vault_id, rel_path, version, requested_by) WHERE status='pending' DO NOTHING",
-            params![id, vault_id, path, user_id, now()],
+            params![id, vault_id, path, user_id, now(), reason],
         )?;
         let request = tx
             .query_row(
