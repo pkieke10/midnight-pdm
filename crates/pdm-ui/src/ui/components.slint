@@ -2,12 +2,83 @@ import { Theme } from "theme.slint";
 import { LineEdit } from "std-widgets.slint";
 
 export enum ButtonTone { quiet, primary, danger }
+export enum WorkbenchIcon { none, inspector, refresh }
+
+export enum SidebarIconKind { vault, folder }
+
+export component SidebarIcon inherits Path {
+    in property <SidebarIconKind> kind: SidebarIconKind.vault;
+    in property <color> tint: Theme.secondary-dim;
+    width: 18px;
+    height: 16px;
+    viewbox-width: 18;
+    viewbox-height: 16;
+    fill: transparent;
+    stroke: root.tint;
+    stroke-width: 1.25px;
+    commands: root.kind == SidebarIconKind.folder
+        ? "M 2.5 4 H 7 L 8.5 5.5 H 15.5 V 13 H 2.5 Z"
+        : "M 2.5 2.5 H 15.5 V 13.5 H 2.5 Z M 5 13.5 V 15 M 13 13.5 V 15 M 11.5 8 A 2.5 2.5 0 1 1 6.5 8 A 2.5 2.5 0 1 1 11.5 8 Z M 9 5.5 V 7 M 9 9 V 10.5";
+}
+
+component InspectorIcon inherits Path {
+    in property <bool> active: false;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    fill: transparent;
+    stroke: root.active ? Theme.accent : Theme.secondary-dim;
+    stroke-width: 1.25px;
+    commands: "M 1.5 3 H 14.5 V 13 H 1.5 Z M 9.5 3 V 13 M 11.5 6 H 13 M 11.5 8 H 13";
+}
+
+export component FileIcon inherits Path {
+    in property <string> extension;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    fill: transparent;
+    stroke: root.extension == "SLDPRT" ? Theme.sky-text
+        : root.extension == "SLDASM" ? Theme.violet
+        : root.extension == "SLDDRW" ? Theme.green
+        : Theme.secondary-dim;
+    stroke-width: 1.2px;
+    commands: "M 3.5 1.5 H 9 L 12.5 5 V 14.5 H 3.5 Z M 9 1.5 V 5 H 12.5 M 6 8 H 10 M 6 11 H 10";
+}
+
+export component SyncIcon inherits Path {
+    in property <string> kind;
+    in property <color> tint: root.kind == "synced" ? Theme.green
+        : root.kind == "conflict" || root.kind == "error" ? Theme.rose-text
+        : root.kind == "modified" || root.kind == "syncing" ? Theme.sky-text
+        : root.kind == "locked" ? Theme.amber-text
+        : Theme.muted-bright;
+    width: 14px;
+    height: 14px;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    fill: transparent;
+    stroke: root.tint;
+    stroke-width: 1.4px;
+    commands: root.kind == "synced" ? "M 3 8 L 6.5 11.5 L 13 5"
+        : root.kind == "modified" ? "M 3 10 L 10 3 L 13 6 L 6 13 H 3 Z M 8.5 4.5 L 11.5 7.5"
+        : root.kind == "syncing" ? "M 13.5 7 A 5.5 5.5 0 1 0 12 12 M 13.5 3 V 7 H 9.5"
+        : root.kind == "conflict" ? "M 8 2 L 14.5 13.5 H 1.5 Z M 8 6 V 9 M 8 10.25 V 11.5"
+        : root.kind == "error" ? "M 4 4 L 12 12 M 12 4 L 4 12"
+        : root.kind == "locked" ? "M 4 7 H 12 V 14 H 4 Z M 5.5 7 V 5 A 2.5 2.5 0 0 1 10.5 5 V 7"
+        : root.kind == "pending" ? "M 13.5 8 A 5.5 5.5 0 1 1 2.5 8 A 5.5 5.5 0 1 1 13.5 8 Z M 8 4.5 V 8 L 10.5 9.5"
+        : "M 5 8 H 11";
+}
 
 export component WorkbenchButton inherits Rectangle {
     in property <string> label;
     in property <ButtonTone> tone: ButtonTone.quiet;
     in property <bool> enabled: true;
     in property <bool> compact: false;
+    in property <WorkbenchIcon> icon: WorkbenchIcon.none;
+    in property <bool> active: false;
     callback clicked();
 
     preferred-width: max(compact ? 42px : 72px, content.preferred-width);
@@ -28,6 +99,10 @@ export component WorkbenchButton inherits Rectangle {
     content := HorizontalLayout {
         padding-left: root.compact ? 8px : 12px;
         padding-right: root.compact ? 8px : 12px;
+        spacing: 6px;
+        cross-axis-alignment: center;
+        if root.icon == WorkbenchIcon.inspector : InspectorIcon { active: root.active; }
+        if root.icon == WorkbenchIcon.refresh : SyncIcon { kind: "syncing"; tint: Theme.secondary-dim; }
         Text {
             text: root.label;
             color: !root.enabled ? Theme.muted

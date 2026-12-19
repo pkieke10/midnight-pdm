@@ -40,19 +40,6 @@ fn parse_extensions(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Glyph shown in the status column for a daemon sync state.
-fn status_icon(state: SyncState) -> &'static str {
-    match state {
-        SyncState::Synced => "✓",
-        SyncState::LocalModified => "●",
-        SyncState::Syncing => "↻",
-        SyncState::Conflict => "⚠",
-        SyncState::LockedOther => "🔒",
-        SyncState::Error => "✗",
-        SyncState::Unknown => "?",
-    }
-}
-
 /// Text shown in the lock column: our own lock, the other owner's name, or
 /// empty when unlocked.
 fn lock_label(is_locked_by_me: bool, locked_by_user: Option<&str>) -> String {
@@ -196,7 +183,7 @@ fn grouped_file_rows(
         let folder_key = folder.to_string();
         let is_expanded = !filter_lower.is_empty() || expanded.contains(&folder_key);
         rows.push(FileRow {
-            icon: (if is_expanded { "▾" } else { "▸" }).into(),
+            folder_expanded: is_expanded,
             version: format!("{} files", files.len()).into(),
             lock: format!(
                 "{} locked · {} modified",
@@ -229,7 +216,7 @@ fn grouped_file_rows(
             rows.extend(files.into_iter().map(|status| {
                 let (sync, sync_kind) = sync_label(status.sync_state);
                 FileRow {
-                    icon: status_icon(status.sync_state).into(),
+                    folder_expanded: false,
                     version: format!("v{}", status.version).into(),
                     lock: lock_label(status.is_locked_by_me, status.locked_by_user.as_deref())
                         .into(),
@@ -1350,7 +1337,7 @@ mod tests {
     }
 
     #[test]
-    fn every_sync_state_has_a_distinct_icon() {
+    fn every_sync_state_has_a_distinct_presentation_kind() {
         let states = [
             SyncState::Synced,
             SyncState::LocalModified,
@@ -1360,11 +1347,14 @@ mod tests {
             SyncState::Error,
             SyncState::Unknown,
         ];
-        let icons: Vec<&str> = states.into_iter().map(status_icon).collect();
-        assert_eq!(icons.len(), 7);
-        for (i, icon) in icons.iter().enumerate() {
-            assert!(!icon.is_empty());
-            assert!(!icons[..i].contains(icon));
+        let kinds: Vec<&str> = states
+            .into_iter()
+            .map(|state| sync_label(state).1)
+            .collect();
+        assert_eq!(kinds.len(), 7);
+        for (i, kind) in kinds.iter().enumerate() {
+            assert!(!kind.is_empty());
+            assert!(!kinds[..i].contains(kind));
         }
     }
 

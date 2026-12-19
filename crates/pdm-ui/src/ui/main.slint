@@ -1,9 +1,9 @@
 import { Button, ComboBox, LineEdit, ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { ButtonTone, Hairline, PropertyRow, SetupField, WorkbenchButton } from "components.slint";
+import { ButtonTone, FileIcon, Hairline, PropertyRow, SetupField, SidebarIcon, SidebarIconKind, SyncIcon, WorkbenchButton, WorkbenchIcon } from "components.slint";
 
 export struct FileRow {
-    icon: string,
+    folder-expanded: bool,
     version: string,
     lock: string,
     lock-kind: string,
@@ -158,6 +158,7 @@ export component MainWindow inherits Window {
                     background: Theme.chrome;
                     HorizontalLayout {
                         padding-left: 14px; padding-right: 12px; spacing: 10px;
+                        cross-axis-alignment: center;
                         Rectangle {
                             width: 30px; height: 30px; background: Theme.inset;
                             border-width: 1px; border-color: Theme.border; border-radius: 7px;
@@ -175,7 +176,8 @@ export component MainWindow inherits Window {
                         height: 38px; background: Theme.inset; border-width: 1px; border-color: Theme.border; border-radius: 5px;
                         HorizontalLayout {
                             padding-left: 10px; padding-right: 8px; spacing: 8px;
-                            Text { text: "▣"; color: Theme.accent; vertical-alignment: center; }
+                            cross-axis-alignment: center;
+                            SidebarIcon { tint: Theme.accent; }
                             Text { text: root.vault-name; color: Theme.text; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                         }
                         // Readout only: backend setup chooses a vault; there is no live vault switch API.
@@ -188,10 +190,15 @@ export component MainWindow inherits Window {
                         border-radius: 4px;
                         HorizontalLayout {
                             padding-left: 9px; padding-right: 9px; spacing: 8px;
-                            Text {
-                                text: i == 0 ? "▦" : i == 1 ? "⌑" : i == 2 ? "◷" : "⚠";
-                                color: root.nav-filter == i ? Theme.accent : Theme.secondary-dim;
-                                width: 18px; horizontal-alignment: center; vertical-alignment: center;
+                            cross-axis-alignment: center;
+                            if i == 0 : SidebarIcon { tint: root.nav-filter == i ? Theme.accent : Theme.secondary-dim; }
+                            if i != 0 : Rectangle {
+                                width: 18px;
+                                height: 16px;
+                                SyncIcon {
+                                    kind: i == 1 ? "locked" : i == 2 ? "pending" : "conflict";
+                                    tint: root.nav-filter == i ? Theme.accent : Theme.secondary-dim;
+                                }
                             }
                             Text {
                                 text: nav;
@@ -214,7 +221,8 @@ export component MainWindow inherits Window {
                         border-radius: 4px;
                         HorizontalLayout {
                             padding-left: 8px; padding-right: 8px; spacing: 8px;
-                            Text { text: "▦"; color: Theme.secondary-dim; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                            cross-axis-alignment: center;
+                            SidebarIcon { kind: SidebarIconKind.folder; }
                             Text { text: "All Vault Files"; color: Theme.secondary; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
                             Text { text: "\{root.file-count}"; color: Theme.muted-bright; font-size: 11px; vertical-alignment: center; }
                         }
@@ -226,7 +234,8 @@ export component MainWindow inherits Window {
                         border-radius: 4px;
                         HorizontalLayout {
                             padding-left: 8px; padding-right: 8px; spacing: 8px;
-                            Text { text: "▰"; color: Theme.secondary-dim; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                            cross-axis-alignment: center;
+                            SidebarIcon { kind: SidebarIconKind.folder; }
                             Text { text: folder; color: Theme.secondary; font-size: 11px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                             Text { text: "\{root.folder-counts[i]}"; color: Theme.muted-bright; font-size: 10px; vertical-alignment: center; }
                         }
@@ -274,8 +283,13 @@ export component MainWindow inherits Window {
                     Text { text: root.folder-label; color: Theme.text-bright; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                     Rectangle { width: 1px; height: 18px; background: Theme.border; }
                     Text { text: root.sync-summary; color: Theme.muted-bright; font-size: 10px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-                    WorkbenchButton { label: "↻  Refresh"; clicked => { root.do-refresh(); } }
-                    WorkbenchButton { label: root.inspector-open ? "Inspector  ▣" : "Inspector  □"; clicked => { root.inspector-open = !root.inspector-open; } }
+                    WorkbenchButton { label: "Refresh"; icon: WorkbenchIcon.refresh; clicked => { root.do-refresh(); } }
+                    WorkbenchButton {
+                        label: "Inspector";
+                        icon: WorkbenchIcon.inspector;
+                        active: root.inspector-open;
+                        clicked => { root.inspector-open = !root.inspector-open; }
+                    }
                     WorkbenchButton { label: root.pending-count > 0 ? "Sync Now (\{root.pending-count})" : "Sync Now"; tone: ButtonTone.primary; clicked => { root.do-sync(); } }
                 }
             }
@@ -290,7 +304,7 @@ export component MainWindow inherits Window {
                         min-width: 100px; preferred-width: root.compact-toolbar ? 160px : 250px;
                         max-width: 250px; height: 30px;
                         text <=> root.filter-text;
-                        placeholder-text: "⌕  filter paths…";
+                        placeholder-text: "Filter paths…";
                     }
                     Rectangle { width: 1px; height: 22px; background: Theme.border; }
                     for tab[i] in (root.compact-toolbar ? [] : ["All", "My locks", "Team locks", "Modified", "Conflicts"]) : Rectangle {
@@ -346,29 +360,33 @@ export component MainWindow inherits Window {
                             padding-left: row.is-folder ? 12px : 10px;
                             padding-right: 10px;
                             spacing: 8px;
-                            if row.is-folder : Text { text: row.icon; color: Theme.secondary-dim; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
-                        if !row.is-folder : Text {
-                            text: row.is-selected ? "☑" : "□";
-                            color: row.is-selected ? Theme.accent : Theme.muted;
-                            font-size: 12px;
-                            width: 22px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        if !row.is-folder : Rectangle {
-                                width: 22px; height: 24px;
-                                Rectangle {
-                                    x: 2px; y: 4px; width: 18px; height: 16px;
-                                    background: row.extension == "SLDPRT" ? #1d2538
-                                        : row.extension == "SLDASM" ? #20233a
-                                        : row.extension == "SLDDRW" ? #1c2b32 : #1a1d2a;
-                                    border-width: 1px;
-                                    border-color: row.extension == "SLDPRT" ? #354461
-                                        : row.extension == "SLDASM" ? #414064
-                                        : row.extension == "SLDDRW" ? #2f5555 : Theme.border;
-                                    border-radius: 3px;
-                                    Text { text: row.icon; color: row.sync-kind == "synced" ? Theme.green : row.sync-kind == "conflict" ? Theme.rose-text : Theme.sky-text; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                            if row.is-folder : Rectangle {
+                                width: 18px;
+                                Path {
+                                    width: 12px; height: 12px;
+                                    viewbox-width: 12; viewbox-height: 12;
+                                    stroke: Theme.secondary-dim;
+                                    stroke-width: 1.25px;
+                                    commands: row.folder-expanded ? "M 3 4.5 L 6 7.5 L 9 4.5" : "M 4.5 3 L 7.5 6 L 4.5 9";
                                 }
+                            }
+                            if !row.is-folder : Rectangle {
+                                width: 22px;
+                                Rectangle {
+                                    width: 12px; height: 12px;
+                                    border-width: 1px; border-radius: 2px;
+                                    border-color: row.is-selected ? Theme.accent : Theme.muted;
+                                    background: row.is-selected ? Theme.checked : transparent;
+                                    if row.is-selected : SyncIcon {
+                                        kind: "synced";
+                                        tint: Theme.accent;
+                                        width: 10px; height: 10px;
+                                    }
+                                }
+                            }
+                            if !row.is-folder : Rectangle {
+                                width: 22px;
+                                FileIcon { extension: row.extension; }
                             }
                             Text {
                                 text: row.is-folder ? row.path : row.name;
@@ -385,7 +403,8 @@ export component MainWindow inherits Window {
                             }
                             HorizontalLayout {
                                 width: 92px; spacing: 5px;
-                                Text { text: row.is-folder ? "" : row.sync-kind == "synced" ? "✓" : row.sync-kind == "conflict" || row.sync-kind == "error" ? "!" : row.sync-kind == "modified" || row.sync-kind == "syncing" ? "●" : "·"; color: row.sync-kind == "synced" ? Theme.green : row.sync-kind == "conflict" || row.sync-kind == "error" ? Theme.rose : row.sync-kind == "modified" || row.sync-kind == "syncing" ? Theme.sky : Theme.muted; vertical-alignment: center; }
+                                cross-axis-alignment: center;
+                                if !row.is-folder : SyncIcon { kind: row.sync-kind; }
                                 Text { text: row.is-folder ? "" : row.sync; color: row.sync-kind == "synced" ? Theme.green : row.sync-kind == "conflict" || row.sync-kind == "error" ? Theme.rose-text : row.sync-kind == "modified" || row.sync-kind == "syncing" ? Theme.sky-text : Theme.muted-bright; font-size: 10px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                             }
                         if row.is-folder : Text { text: "\{row.version}"; color: Theme.muted-bright; font-size: 10px; width: 156px; horizontal-alignment: right; vertical-alignment: center; }
@@ -546,6 +565,7 @@ export component MainWindow inherits Window {
                     height: 58px;
                     HorizontalLayout {
                         padding-left: 18px; padding-right: 16px; spacing: 10px;
+                        cross-axis-alignment: center;
                         Rectangle { width: 30px; height: 30px; background: Theme.inset; border-width: 1px; border-color: Theme.border; border-radius: 7px; Image { source: @image-url("../../../../assets/midnight-pdm-64.png"); width: 28px; height: 28px; } }
                         Text { text: "Midnight PDM — Setup"; color: Theme.text-bright; font-size: 16px; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
                         WorkbenchButton { label: "×"; compact: true; clicked => { root.wiz-close(); } }
@@ -673,6 +693,7 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding: 20px; spacing: 14px;
                 HorizontalLayout {
+                    cross-axis-alignment: center;
                     Rectangle { width: 36px; height: 36px; background: Theme.inset; border-width: 1px; border-color: Theme.border; border-radius: 8px; Image { source: @image-url("../../../../assets/midnight-pdm-64.png"); width: 34px; height: 34px; } }
                     Text { text: "Software Update"; color: Theme.text-bright; font-size: 16px; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
                     WorkbenchButton { label: "×"; compact: true; clicked => { root.upd-later(); } }
