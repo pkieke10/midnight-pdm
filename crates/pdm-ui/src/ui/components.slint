@@ -1,0 +1,89 @@
+import { Theme } from "theme.slint";
+import { LineEdit } from "std-widgets.slint";
+
+export enum ButtonTone { quiet, primary, danger }
+
+export component WorkbenchButton inherits Rectangle {
+    in property <string> label;
+    in property <ButtonTone> tone: ButtonTone.quiet;
+    in property <bool> enabled: true;
+    in property <bool> compact: false;
+    callback clicked();
+
+    preferred-width: compact ? 58px : 94px;
+    min-width: compact ? 42px : 72px;
+    preferred-height: compact ? 25px : 30px;
+    background: !root.enabled ? Theme.chrome
+        : root.tone == ButtonTone.primary ? (hit.has-hover ? Theme.accent-hover : Theme.accent)
+        : root.tone == ButtonTone.danger ? (hit.has-hover ? #35202b : #211923)
+        : (hit.has-hover ? Theme.row-hover : Theme.chrome);
+    border-width: 1px;
+    border-color: root.tone == ButtonTone.primary ? Theme.accent
+        : root.tone == ButtonTone.danger ? #4a2938
+        : Theme.border;
+    border-radius: 5px;
+
+    Text {
+        text: root.label;
+        color: !root.enabled ? Theme.muted
+            : root.tone == ButtonTone.primary ? Theme.ink
+            : root.tone == ButtonTone.danger ? Theme.rose-text : Theme.text;
+        font-size: 12px;
+        font-weight: root.tone == ButtonTone.primary ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        x: 4px;
+        y: 2px;
+        width: max(0px, parent.width - 8px);
+        height: max(0px, parent.height - 4px);
+        overflow: elide;
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Hairline inherits Rectangle {
+    preferred-height: 1px;
+    height: 1px;
+    background: Theme.hairline;
+}
+
+export component PropertyRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: Theme.secondary;
+    in property <bool> mono: false;
+    preferred-height: 40px;
+    background: transparent;
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: root.label; color: Theme.muted-bright; font-size: 10px; width: 76px; vertical-alignment: center; }
+        Text { text: root.value; color: root.value-color; font-family: root.mono ? "Monospace" : "Sans"; font-size: 10px; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; overflow: elide; }
+    }
+    Rectangle { x: 0px; y: parent.height - 1px; width: 100%; height: 1px; background: Theme.hairline; }
+}
+
+export component SetupField inherits Rectangle {
+    in property <string> label;
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> secret: false;
+    in property <bool> browse: false;
+    callback browse-clicked();
+    preferred-height: 38px;
+    background: transparent;
+    HorizontalLayout {
+        spacing: 10px;
+        Text { text: root.label; color: Theme.secondary-dim; font-size: 11px; width: 92px; vertical-alignment: center; }
+        LineEdit {
+            horizontal-stretch: 1;
+            text <=> root.text;
+            placeholder-text: root.placeholder;
+            input-type: root.secret ? InputType.password : InputType.text;
+        }
+        if root.browse : WorkbenchButton { label: "…"; compact: true; clicked => { root.browse-clicked(); } }
+    }
+}

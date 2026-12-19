@@ -1,12 +1,18 @@
-// Midnight PDM desktop UI — dark theme, Slint.
-import { Button, LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { ButtonTone, Hairline, PropertyRow, SetupField, WorkbenchButton } from "components.slint";
 
 export struct FileRow {
     icon: string,
     version: string,
     lock: string,
+    lock-kind: string,
+    sync: string,
+    sync-kind: string,
     path: string,
+    name: string,
     folder: string,
+    extension: string,
     is-folder: bool,
     is-selected: bool,
 }
@@ -17,26 +23,41 @@ export struct VersionRow {
 }
 
 export component MainWindow inherits Window {
-    // `width`/`height` on Window constrain its layout size and prevent the
-    // native window manager from resizing it. Use preferred dimensions for
-    // the initial size, with minimums to keep the toolbar and dialogs usable.
-    preferred-width: 1180px;
-    preferred-height: 760px;
-    min-width: 960px;
-    min-height: 560px;
-    background: #0e1118;
+    preferred-width: 1480px;
+    preferred-height: 900px;
+    min-width: 1120px;
+    min-height: 680px;
+    background: Theme.window;
     default-font-family: "Sans";
-    default-font-size: 14px;
+    default-font-size: 12px;
 
-    // ---------- state pushed from Rust ----------
     in-out property <string> status-msg: "";
     in-out property <string> daemon-text: "daemon…";
     in-out property <bool> daemon-ok: false;
     in-out property <string> vault-text: "";
+    in-out property <string> vault-name: "Vault";
+    in-out property <string> folder-label: "All Vault Files";
+    in-out property <int> nav-filter: 0;
+    in-out property <int> status-filter: 0;
+    in-out property <int> display-extension-index: 0;
+    in-out property <int> setup-tab: 0;
+    in-out property <[string]> folders: [];
+    in-out property <[int]> folder-counts: [];
+    in-out property <int> visible-count: 0;
+    in-out property <[string]> extensions: [];
+    in-out property <string> local-folder-name: "";
+    in-out property <string> auto-lock-summary: "Disabled";
     in-out property <int> pending-count: 0;
+    in-out property <int> file-count: 0;
+    in-out property <int> lock-count: 0;
+    in-out property <int> team-lock-count: 0;
+    in-out property <int> modified-count: 0;
+    in-out property <int> conflict-count: 0;
+    in-out property <string> sync-summary: "";
     in-out property <[FileRow]> files: [];
     in-out property <[VersionRow]> versions: [];
     in-out property <string> history-title: "";
+    in-out property <bool> show-history-modal: false;
     in-out property <bool> show-wizard: false;
     in-out property <bool> wiz-authed: false;
     in-out property <bool> wiz-busy: false;
@@ -45,6 +66,25 @@ export component MainWindow inherits Window {
     in-out property <string> filter-text: "";
     in-out property <string> selected-path: "";
     in-out property <int> selected-count: 0;
+    in-out property <bool> selection-can-lock: false;
+    in-out property <bool> selection-can-unlock: false;
+    in-out property <bool> selection-can-history: false;
+    in-out property <bool> inspector-open: true;
+    in-out property <int> inspector-tab: 0;
+    in-out property <string> inspector-name: "Select a file";
+    in-out property <string> inspector-extension: "FILE";
+    in-out property <string> inspector-path: "";
+    in-out property <string> inspector-version: "—";
+    in-out property <string> inspector-lock: "Available";
+    in-out property <string> inspector-lock-kind: "available";
+    in-out property <string> inspector-sync: "Unknown";
+    in-out property <string> inspector-sync-kind: "unknown";
+    in-out property <string> inspector-device: "";
+    in-out property <string> inspector-expiry: "";
+    in-out property <string> inspector-error: "";
+    in-out property <bool> inspector-has-file: false;
+    in-out property <bool> inspector-can-lock: false;
+    in-out property <bool> inspector-can-unlock: false;
     in-out property <string> wiz-server: "";
     in-out property <string> wiz-user: "";
     in-out property <string> wiz-pass: "";
@@ -57,8 +97,8 @@ export component MainWindow inherits Window {
     in-out property <string> update-url: "";
     in-out property <string> update-msg: "";
     in-out property <bool> update-downloading: false;
+    in-out property <bool> show-reset-confirm: false;
 
-    // ---------- callbacks ----------
     callback poll();
     callback do-sync();
     callback do-setup();
@@ -71,6 +111,8 @@ export component MainWindow inherits Window {
     callback do-restore(int);
     callback do-close-history();
     callback row-clicked(string, bool);
+    callback row-selection-toggle(string);
+    callback reset-confirmed();
     callback row-lock(string);
     callback row-unlock(string);
     callback row-history(string);
@@ -84,6 +126,11 @@ export component MainWindow inherits Window {
     callback wiz-pick(int);
     callback upd-download();
     callback upd-later();
+    callback view-changed(int);
+    callback extension-changed(int);
+    callback folder-jump(string);
+    callback inspector-action();
+    callback inspector-history(string);
 
     Timer {
         interval: 50ms;
@@ -91,598 +138,551 @@ export component MainWindow inherits Window {
         triggered => { root.poll(); }
     }
 
-    // ================= header =================
-    Rectangle {
-        x: 0; y: 0; width: 100%; height: 52px;
-        background: #141a26;
-        border-width: 0; border-color: transparent;
-        Rectangle { x: 0; y: 51px; width: 100%; height: 1px; background: #232c40; }
-
-        HorizontalLayout {
-            padding-left: 14px; padding-right: 14px;
-            spacing: 10px;
+    // Full-height workspace; narrow separators keep the three panes legible.
+    HorizontalLayout {
+        spacing: 0px;
+        Rectangle {
+            width: 248px;
+            background: Theme.chrome;
             VerticalLayout {
-                alignment: center;
-                Text { text: "Midnight PDM"; color: #e8ecf4; font-size: 16px; font-weight: 600; vertical-alignment: center; }
-            }
-            Rectangle {
-                width: 8px; height: 8px; border-radius: 4px;
-                background: root.daemon-ok ? #34d399 : #64748b;
-                vertical-stretch: 0; horizontal-stretch: 0;
-            }
-            Text {
-                text: root.daemon-text;
-                color: #9aa7bd;
-                vertical-alignment: center;
-                width: 240px;
-                overflow: elide;
-            }
-            if root.vault-text != "" : Text { text: root.vault-text; color: #64748b; vertical-alignment: center; }
-            Text { text: "pending: \{root.pending-count}"; color: #64748b; vertical-alignment: center; }
-            Rectangle { horizontal-stretch: 1; }
-            Button {
-                vertical-stretch: 0;
-                text: "Sync Now";
-                primary: true;
-                clicked => { root.do-sync(); }
-            }
-            Button {
-                vertical-stretch: 0;
-                text: "Check for Updates";
-                clicked => { root.do-check-updates(); }
-            }
-            Button {
-                vertical-stretch: 0;
-                text: "Setup";
-                clicked => { root.do-setup(); }
-            }
-        }
-    }
-
-    // ================= status + filter row =================
-    Rectangle {
-        x: 0; y: 52px; width: 100%; height: 40px;
-        background: #10151f;
-        HorizontalLayout {
-            padding-left: 14px; padding-right: 14px;
-            spacing: 12px;
-            Text {
-                text: root.status-msg;
-                color: #8b96ad;
-                font-size: 12px;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-                overflow: elide;
-            }
-            LineEdit {
-                width: 240px;
-                height: 28px;
-                text <=> root.filter-text;
-                placeholder-text: "filter paths…";
-            }
-        }
-    }
-
-    // ================= file list =================
-    Rectangle {
-        x: 0; y: 92px; width: 100%; height: parent.height - 92px - 52px;
-        background: #0e1118;
-
-        VerticalLayout {
-            padding: 8px;
-            spacing: 6px;
-
-            // column header
-            HorizontalLayout {
-                padding-left: 12px; padding-right: 12px;
-                spacing: 14px;
-                Text { text: ""; width: 24px; }
-                Text { text: "ver"; color: #64748b; font-size: 11px; width: 44px; }
-                Text { text: "lock"; color: #64748b; font-size: 11px; width: 90px; }
-                Text { text: "path"; color: #64748b; font-size: 11px; horizontal-stretch: 1; }
-                Text { text: ""; width: 150px; }
-            }
-            Rectangle { height: 1px; background: #232c40; }
-
-            ScrollView {
-                vertical-stretch: 1;
+                spacing: 0px;
+                Rectangle {
+                    height: 56px;
+                    background: Theme.chrome;
+                    HorizontalLayout {
+                        padding-left: 14px; padding-right: 12px; spacing: 10px;
+                        Rectangle {
+                            width: 30px; height: 30px; background: Theme.inset;
+                            border-width: 1px; border-color: Theme.border; border-radius: 7px;
+                            Image { source: @image-url("../../../../assets/midnight-pdm-64.png"); width: 28px; height: 28px; }
+                        }
+                        Text { text: "Midnight PDM"; color: Theme.text-bright; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                    }
+                }
+                Hairline {}
                 VerticalLayout {
-                    for row[i] in root.files : Rectangle {
-                        height: row.is-folder ? 32px : 30px;
-                        background: row.is-folder ? #171f2d
-                            : row.is-selected ? #1b2334 : #121826;
+                    padding: 12px;
+                    spacing: 8px;
+                    Text { text: "ACTIVE VAULT"; color: Theme.muted; font-size: 10px; font-weight: 600; }
+                    Rectangle {
+                        height: 38px; background: Theme.inset; border-width: 1px; border-color: Theme.border; border-radius: 5px;
+                        HorizontalLayout {
+                            padding-left: 10px; padding-right: 8px; spacing: 8px;
+                            Text { text: "▣"; color: Theme.accent; vertical-alignment: center; }
+                            Text { text: root.vault-name; color: Theme.text; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                        }
+                        // Readout only: backend setup chooses a vault; there is no live vault switch API.
+                    }
+                    Rectangle { height: 12px; }
+                    Text { text: "WORKSPACE"; color: Theme.muted; font-size: 10px; font-weight: 600; }
+                    for nav[i] in ["Vault Explorer", "Active Locks", "Pending Changes", "Conflicts"] : Rectangle {
+                        height: 34px;
+                        background: root.nav-filter == i ? Theme.row-selected : nav-hit.has-hover ? Theme.row-hover : transparent;
                         border-radius: 4px;
-                        border-width: 1px;
-                        border-color: row.is-folder ? #27334a
-                            : row.is-selected ? #3b4a6b : #1d2637;
+                        HorizontalLayout {
+                            padding-left: 9px; padding-right: 9px; spacing: 8px;
+                            Text {
+                                text: i == 0 ? "▦" : i == 1 ? "⌑" : i == 2 ? "◷" : "⚠";
+                                color: root.nav-filter == i ? Theme.accent : Theme.secondary-dim;
+                                width: 18px; horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            Text {
+                                text: nav;
+                                color: root.nav-filter == i ? Theme.text-bright : Theme.secondary;
+                                font-size: 12px; horizontal-stretch: 1; vertical-alignment: center;
+                            }
+                            Text {
+                                text: i == 0 ? "\{root.file-count}" : i == 1 ? "\{root.lock-count + root.team-lock-count}" : i == 2 ? "\{root.pending-count}" : "\{root.conflict-count}";
+                                color: root.nav-filter == i ? Theme.accent : Theme.muted-bright;
+                                font-size: 11px; vertical-alignment: center;
+                            }
+                        }
+                        nav-hit := TouchArea { mouse-cursor: pointer; clicked => { root.nav-filter = i; root.view-changed(i); } }
+                    }
+                    Rectangle { height: 12px; }
+                    Text { text: "FOLDERS"; color: Theme.muted; font-size: 10px; font-weight: 600; }
+                    Rectangle {
+                        height: 30px;
+                        background: root.folder-label == "All Vault Files" ? Theme.row-selected : folder-root-hit.has-hover ? Theme.row-hover : transparent;
+                        border-radius: 4px;
+                        HorizontalLayout {
+                            padding-left: 8px; spacing: 8px;
+                            Text { text: "▦"; color: Theme.secondary-dim; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: "All Vault Files"; color: Theme.secondary; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                            Text { text: "\{root.file-count}"; color: Theme.muted-bright; font-size: 11px; vertical-alignment: center; }
+                        }
+                        folder-root-hit := TouchArea { mouse-cursor: pointer; clicked => { root.folder-jump(""); } }
+                    }
+                    for folder[i] in root.folders : Rectangle {
+                        height: 28px;
+                        background: root.folder-label == folder ? Theme.row-selected : folder-hit.has-hover ? Theme.row-hover : transparent;
+                        border-radius: 4px;
+                        HorizontalLayout {
+                            padding-left: 8px; spacing: 8px;
+                            Text { text: "▰"; color: Theme.secondary-dim; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                            Text { text: folder; color: Theme.secondary; font-size: 11px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                            Text { text: "\{root.folder-counts[i]}"; color: Theme.muted-bright; font-size: 10px; vertical-alignment: center; }
+                        }
+                        folder-hit := TouchArea { mouse-cursor: pointer; clicked => { root.folder-jump(folder); } }
+                    }
+                    Rectangle { height: 12px; }
+                    Text { text: "AUTO-LOCK EXTENSIONS"; color: Theme.muted; font-size: 10px; font-weight: 600; }
+                    Text {
+                        text: root.auto-lock-summary;
+                        color: Theme.secondary-dim; font-size: 11px; wrap: word-wrap;
+                        max-height: 50px; overflow: elide;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+                Hairline {}
+                VerticalLayout {
+                    padding: 12px; spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 7px;
+                        Rectangle { width: 7px; height: 7px; border-radius: 4px; background: root.daemon-ok ? Theme.green : Theme.rose; }
+                        Text { text: root.daemon-text; color: root.daemon-ok ? Theme.green : Theme.rose-text; font-size: 11px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                    }
+                    Text { text: root.local-folder-name; color: Theme.muted-bright; font-size: 10px; overflow: elide; }
+                    HorizontalLayout {
+                        spacing: 7px;
+                        WorkbenchButton { label: "Updates"; compact: true; clicked => { root.do-check-updates(); } }
+                        WorkbenchButton { label: "Setup"; compact: true; clicked => { root.do-setup(); } }
+                    }
+                }
+            }
+        }
+        Hairline { width: 1px; height: 100%; }
 
-                        TouchArea {
-                            enabled: row.is-folder;
-                            mouse-cursor: pointer;
-                            clicked => {
-                                if row.is-folder {
-                                    root.row-folder-toggle(row.folder);
+        // Center workspace
+        VerticalLayout {
+            spacing: 0px;
+            Rectangle {
+                height: 56px; background: Theme.chrome;
+                HorizontalLayout {
+                    padding-left: 18px; padding-right: 16px; spacing: 9px;
+                    Text { text: root.vault-name; color: Theme.muted-bright; font-size: 11px; vertical-alignment: center; }
+                    Text { text: "/"; color: Theme.muted; vertical-alignment: center; }
+                    Text { text: root.folder-label; color: Theme.text-bright; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                    Rectangle { width: 1px; height: 18px; background: Theme.border; }
+                    Text { text: root.sync-summary; color: Theme.muted-bright; font-size: 10px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                    WorkbenchButton { label: "↻  Refresh"; clicked => { root.do-refresh(); } }
+                    WorkbenchButton { label: root.inspector-open ? "Inspector  ▣" : "Inspector  □"; clicked => { root.inspector-open = !root.inspector-open; } }
+                    WorkbenchButton { label: root.pending-count > 0 ? "Sync Now (\{root.pending-count})" : "Sync Now"; tone: ButtonTone.primary; clicked => { root.do-sync(); } }
+                }
+            }
+            Hairline {}
+            Rectangle {
+                height: 48px; background: Theme.toolbar;
+                HorizontalLayout {
+                    padding-left: 14px; padding-right: 14px; spacing: 8px;
+                    LineEdit {
+                        width: 250px; height: 30px;
+                        text <=> root.filter-text;
+                        placeholder-text: "⌕  filter paths…";
+                    }
+                    Rectangle { width: 1px; height: 22px; background: Theme.border; }
+                    for tab[i] in ["All", "My locks", "Team locks", "Modified", "Conflicts"] : Rectangle {
+                        height: 28px;
+                        width: i == 0 ? 48px : i == 1 ? 76px : i == 2 ? 82px : i == 3 ? 76px : 76px;
+                        background: root.status-filter == i ? Theme.row-selected : tab-hit.has-hover ? Theme.row-hover : transparent;
+                        border-radius: 4px;
+                        Text { text: tab; color: root.status-filter == i ? Theme.accent : Theme.secondary-dim; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                        tab-hit := TouchArea { mouse-cursor: pointer; clicked => { root.status-filter = i; root.view-changed(10 + i); } }
+                    }
+                    if root.extensions.length > 0 : ComboBox {
+                        width: 110px;
+                        model: root.extensions;
+                        current-index: root.display-extension-index;
+                        selected => { root.extension-changed(self.current-index); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text { text: "\{root.visible-count} files"; color: Theme.muted-bright; font-size: 10px; vertical-alignment: center; }
+                }
+            }
+            Hairline {}
+            // File table header
+            Rectangle {
+                height: 34px; background: Theme.chrome;
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; spacing: 8px;
+                    Text { text: ""; width: 22px; }
+                    Text { text: "PATH"; color: Theme.muted-bright; font-size: 10px; horizontal-stretch: 1; vertical-alignment: center; }
+                    Text { text: "VER"; color: Theme.muted-bright; font-size: 10px; width: 50px; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { text: "LOCK"; color: Theme.muted-bright; font-size: 10px; width: 130px; vertical-alignment: center; }
+                    Text { text: "SYNC"; color: Theme.muted-bright; font-size: 10px; width: 92px; vertical-alignment: center; }
+                    Text { text: "ACTIONS"; color: Theme.muted-bright; font-size: 10px; width: 156px; horizontal-alignment: right; vertical-alignment: center; }
+                }
+            }
+            Hairline {}
+            Rectangle {
+                background: Theme.canvas;
+                vertical-stretch: 1;
+                ListView {
+                    width: 100%; height: 100%;
+                    for row[i] in root.files : Rectangle {
+                        height: row.is-folder ? 38px : 40px;
+                        background: row.is-folder ? #11141f
+                            : row.is-selected ? Theme.row-selected
+                            : Theme.canvas;
+                        HorizontalLayout {
+                            padding-left: row.is-folder ? 12px : 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            if row.is-folder : Text { text: row.icon; color: Theme.secondary-dim; width: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                        if !row.is-folder : Text {
+                            text: row.is-selected ? "☑" : "□";
+                            color: row.is-selected ? Theme.accent : Theme.muted;
+                            font-size: 12px;
+                            width: 22px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if !row.is-folder : Rectangle {
+                                width: 22px; height: 24px;
+                                Rectangle {
+                                    x: 2px; y: 4px; width: 18px; height: 16px;
+                                    background: row.extension == "SLDPRT" ? #1d2538
+                                        : row.extension == "SLDASM" ? #20233a
+                                        : row.extension == "SLDDRW" ? #1c2b32 : #1a1d2a;
+                                    border-width: 1px;
+                                    border-color: row.extension == "SLDPRT" ? #354461
+                                        : row.extension == "SLDASM" ? #414064
+                                        : row.extension == "SLDDRW" ? #2f5555 : Theme.border;
+                                    border-radius: 3px;
+                                    Text { text: row.icon; color: row.sync-kind == "synced" ? Theme.green : row.sync-kind == "conflict" ? Theme.rose-text : Theme.sky-text; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
                                 }
                             }
-                        }
-                        if row.is-folder : HorizontalLayout {
-                            padding-left: 10px; padding-right: 8px;
-                            spacing: 10px;
                             Text {
-                                text: row.icon;
-                                color: #94a3b8;
-                                width: 18px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                                text: row.is-folder ? row.path : row.name;
+                                color: row.is-folder ? Theme.secondary : Theme.text;
+                                font-size: row.is-folder ? 11px : 12px;
+                                font-weight: row.is-folder ? 600 : 400;
+                                horizontal-stretch: 1; vertical-alignment: center; overflow: elide;
                             }
-                            Text {
-                                text: row.path;
-                                color: #cbd5e1;
-                                font-size: 12px;
-                                font-weight: 600;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: row.version;
-                                color: #64748b;
-                                font-size: 11px;
-                                vertical-alignment: center;
-                            }
-                        }
-                        if !row.is-folder : HorizontalLayout {
-                            padding-left: 10px; padding-right: 8px;
-                            spacing: 14px;
-                            Text {
-                                text: row.icon;
-                                color: row.icon == "✓" ? #34d399
-                                     : row.icon == "⚠" ? #fbbf24
-                                     : row.icon == "✗" ? #f87171
-                                     : row.icon == "🔒" ? #60a5fa
-                                     : #94a3b8;
-                                width: 24px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: row.version;
-                                color: #8b96ad;
-                                font-size: 12px;
-                                width: 44px;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: row.lock;
-                                color: row.lock == "me" ? #34d399 : #8b96ad;
-                                font-size: 12px;
-                                width: 90px;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: row.path;
-                                color: #dbe2ee;
-                                font-size: 13px;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                                vertical-alignment: center;
+                            Text { text: row.is-folder ? "" : row.version; color: Theme.secondary-dim; font-family: "Monospace"; font-size: 11px; width: 50px; horizontal-alignment: right; vertical-alignment: center; }
+                            HorizontalLayout {
+                                width: 130px; spacing: 5px;
+                                Text { text: row.is-folder ? "" : (row.lock-kind == "me" ? "◆" : row.lock-kind == "team" ? "◆" : "○"); color: row.lock-kind == "me" ? Theme.violet : row.lock-kind == "team" ? Theme.amber : Theme.muted-bright; vertical-alignment: center; }
+                                Text { text: row.is-folder ? row.lock : row.lock; color: row.lock-kind == "me" ? Theme.violet : row.lock-kind == "team" ? Theme.amber-text : Theme.muted-bright; font-size: 11px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                             }
                             HorizontalLayout {
-                                spacing: 4px;
-                                Button {
-                                    vertical-stretch: 0;
-                                    text: "lock";
-                                    height: 22px;
-                                    clicked => { root.row-lock(row.path); }
-                                }
-                                Button {
-                                    vertical-stretch: 0;
-                                    text: "unlock";
-                                    height: 22px;
-                                    clicked => { root.row-unlock(row.path); }
-                                }
-                                Button {
-                                    vertical-stretch: 0;
-                                    text: "hist";
-                                    height: 22px;
-                                    clicked => { root.row-history(row.path); }
-                                }
+                                width: 92px; spacing: 5px;
+                                Text { text: row.is-folder ? "" : row.sync-kind == "synced" ? "✓" : row.sync-kind == "conflict" || row.sync-kind == "error" ? "!" : row.sync-kind == "modified" || row.sync-kind == "syncing" ? "●" : "·"; color: row.sync-kind == "synced" ? Theme.green : row.sync-kind == "conflict" || row.sync-kind == "error" ? Theme.rose : row.sync-kind == "modified" || row.sync-kind == "syncing" ? Theme.sky : Theme.muted; vertical-alignment: center; }
+                                Text { text: row.is-folder ? "" : row.sync; color: row.sync-kind == "synced" ? Theme.green : row.sync-kind == "conflict" || row.sync-kind == "error" ? Theme.rose-text : row.sync-kind == "modified" || row.sync-kind == "syncing" ? Theme.sky-text : Theme.muted-bright; font-size: 10px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                            }
+                        if row.is-folder : Text { text: "\{row.version}"; color: Theme.muted-bright; font-size: 10px; width: 156px; horizontal-alignment: right; vertical-alignment: center; }
+                        if !row.is-folder : HorizontalLayout {
+                                width: 156px; spacing: 4px;
+                                Rectangle { horizontal-stretch: 1; }
+                                if row.lock-kind == "available" : WorkbenchButton { label: "Lock"; compact: true; clicked => { root.row-lock(row.path); } }
+                                if row.lock-kind == "me" : WorkbenchButton { label: "Unlock"; compact: true; tone: ButtonTone.primary; clicked => { root.row-unlock(row.path); } }
+                                WorkbenchButton { label: "History"; compact: true; clicked => { root.row-history(row.path); } }
                             }
                         }
+                        if row.is-folder : TouchArea {
+                            x: 0; y: 0; width: max(0px, parent.width - 156px); height: 100%;
+                            mouse-cursor: pointer;
+                            clicked => { root.row-folder-toggle(row.folder); }
+                        }
                         if !row.is-folder : TouchArea {
-                            x: 0; y: 0; width: max(0px, parent.width - 164px); height: 100%;
+                            x: 0; y: 0; width: 30px; height: 100%;
+                            mouse-cursor: pointer;
+                            clicked => { root.row-selection-toggle(row.path); }
+                        }
+                        if !row.is-folder : TouchArea {
+                            x: 30px; y: 0; width: max(0px, parent.width - 204px); height: 100%;
                             mouse-cursor: pointer;
                             pointer-event(event) => {
-                                if event.button == PointerEventButton.left
-                                    && event.kind == PointerEventKind.down {
+                                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
                                     root.row-clicked(row.path, event.modifiers.shift);
                                 }
                             }
                         }
+                        Rectangle { x: 0px; y: parent.height - 1px; width: 100%; height: 1px; background: row.is-folder ? #1e2334 : #191d2c; }
                     }
                 }
             }
-
-            // bottom action bar (was clipped in egui)
+            // Compact action strip with existing batch IPC actions.
             Rectangle {
-                height: 44px;
-                background: #121826;
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: #232c40;
+                height: 46px; background: Theme.chrome;
+                Hairline { y: 0px; }
                 HorizontalLayout {
-                    padding-left: 10px; padding-right: 10px;
-                    spacing: 8px;
-                    Button {
-                        text: "Lock selected";
-                        enabled: root.selected-count > 0;
-                        clicked => { root.do-lock(); }
+                    padding-left: 12px; padding-right: 12px; spacing: 7px;
+                    WorkbenchButton { label: "Lock selected"; enabled: root.selection-can-lock; clicked => { root.do-lock(); } }
+                    WorkbenchButton { label: "Unlock & Sync"; enabled: root.selection-can-unlock; clicked => { root.do-unlock(); } }
+                    WorkbenchButton { label: "History"; enabled: root.selection-can-history; clicked => { root.do-history(); } }
+                    WorkbenchButton { label: "Reset & Pull"; tone: ButtonTone.danger; clicked => { root.show-reset-confirm = true; } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text { text: root.selected-count == 0 ? "No selection" : root.selected-count == 1 ? "selected: \{root.selected-path}" : "\{root.selected-count} selected"; color: Theme.muted-bright; font-size: 10px; width: 240px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                }
+            }
+        }
+
+        if root.inspector-open : Hairline { width: 1px; height: 100%; }
+        if root.inspector-open : Rectangle {
+            width: 334px; background: Theme.chrome;
+            VerticalLayout {
+                spacing: 0px;
+                Rectangle {
+                    height: 68px; background: Theme.chrome;
+                    HorizontalLayout {
+                        padding: 14px; spacing: 10px;
+                        Rectangle { width: 38px; height: 38px; background: Theme.inset-raised; border-width: 1px; border-color: Theme.border; border-radius: 5px;
+                            Text { text: root.inspector-extension; color: Theme.accent; font-family: "Monospace"; font-size: 9px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 3px;
+                            Text { text: root.inspector-name; color: Theme.text-bright; font-size: 13px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                            Text { text: "\{root.inspector-extension}  ·  \{root.inspector-version}"; color: Theme.muted-bright; font-family: "Monospace"; font-size: 10px; vertical-alignment: center; }
+                        }
+                        WorkbenchButton { label: "×"; compact: true; clicked => { root.inspector-open = false; } }
                     }
-                    Button {
-                        text: "Unlock & Sync";
-                        enabled: root.selected-count > 0;
-                        clicked => { root.do-unlock(); }
-                    }
-                    Button {
-                        text: "History";
-                        enabled: root.selected-count == 1;
-                        clicked => { root.do-history(); }
-                    }
-                    Button {
-                        text: "Refresh";
-                        clicked => { root.do-refresh(); }
-                    }
-                    Button {
-                        text: "Reset & Pull";
-                        clicked => { root.do-reset(); }
+                }
+                Hairline {}
+                HorizontalLayout {
+                    height: 40px; padding-left: 14px; padding-right: 14px; spacing: 5px;
+                    for tab[i] in ["Overview", "History"] : Rectangle {
+                        width: 76px; height: 28px;
+                        background: root.inspector-tab == i ? Theme.row-selected : ins-tab-hit.has-hover ? Theme.row-hover : transparent;
+                        border-radius: 4px;
+                        Text { text: tab; color: root.inspector-tab == i ? Theme.accent : Theme.secondary-dim; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                        ins-tab-hit := TouchArea { mouse-cursor: pointer; clicked => { root.inspector-tab = i; if i == 1 && root.inspector-has-file { root.inspector-history(root.inspector-path); } } }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    Text {
-                        text: root.selected-count == 0
-                            ? "— select a file or use row buttons"
-                            : root.selected-count == 1
-                            ? "selected: " + root.selected-path
-                                : "\{root.selected-count} files selected";
-                        color: #64748b;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        width: 280px;
-                        overflow: elide;
-                    }
                 }
-            }
-        }
-    }
-
-    // ================= history dialog =================
-    if root.history-title != "" : Rectangle {
-        x: (root.width - 620px) / 2;
-        y: (root.height - 420px) / 2;
-        width: 620px;
-        height: 420px;
-        background: #161d2c;
-        border-radius: 10px;
-        border-width: 1px;
-        border-color: #33405e;
-
-        VerticalLayout {
-            padding: 16px;
-            spacing: 10px;
-            HorizontalLayout {
-                Text {
-                    text: "History: " + root.history-title;
-                    color: #e8ecf4;
-                    font-size: 15px;
-                    font-weight: 600;
-                    horizontal-stretch: 1;
-                }
-                Button {
-                    text: "Close";
-                    clicked => { root.do-close-history(); }
-                }
-            }
-            Rectangle { height: 1px; background: #2a3550; }
-            ScrollView {
-                vertical-stretch: 1;
-                VerticalLayout {
-                    for v[i] in root.versions : HorizontalLayout {
-                        padding: 4px;
-                        spacing: 14px;
-                        Text { text: "v\{v.version}"; color: #7dd3fc; width: 50px; }
-                        Text { text: v.label; color: #c6cede; horizontal-stretch: 1; overflow: elide; }
-                        Button {
-                            vertical-stretch: 0;
-                            text: "Restore";
-                            height: 24px;
-                            clicked => { root.do-restore(v.version); }
-                        }
-                    }
-                    if root.versions.length == 0 : Text {
-                        text: "no versions / daemon offline";
-                        color: #64748b;
-                    }
-                }
-            }
-        }
-    }
-
-    // ================= update dialog =================
-    if root.show-update && root.update-tag != "" : Rectangle {
-        x: (root.width - 480px) / 2;
-        y: (root.height - 240px) / 2 - 40px;
-        width: 480px;
-        height: 240px;
-        background: #161d2c;
-        border-radius: 10px;
-        border-width: 1px;
-        border-color: #33405e;
-
-        VerticalLayout {
-            padding: 18px;
-            spacing: 12px;
-            Text {
-                text: "Software Update";
-                color: #e8ecf4;
-                font-size: 15px;
-                font-weight: 600;
-            }
-            VerticalLayout {
-                spacing: 6px;
-                Text {
-                    text: "Version " + root.update-tag + " is available";
-                    color: #c6cede;
-                }
-                if root.update-url != "" : Text {
-                    text: root.update-url;
-                    color: #7dd3fc;
-                    font-size: 12px;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Button {
-                        text: "Download & Install";
-                        primary: true;
-                        enabled: !root.update-downloading;
-                        clicked => { root.upd-download(); }
-                    }
-                    if root.update-downloading : Text {
-                        text: "downloading…";
-                        color: #8b96ad;
-                        vertical-alignment: center;
-                    }
-                    Button {
-                        text: "Later";
-                        clicked => { root.upd-later(); }
-                    }
-                    Button {
-                        text: "Close";
-                        clicked => { root.upd-later(); }
-                    }
-                }
-            }
-        }
-    }
-    if root.show-update && root.update-tag == "" : Rectangle {
-        x: (root.width - 480px) / 2;
-        y: (root.height - 160px) / 2 - 40px;
-        width: 480px;
-        height: 160px;
-        background: #161d2c;
-        border-radius: 10px;
-        border-width: 1px;
-        border-color: #33405e;
-
-        VerticalLayout {
-            padding: 18px;
-            spacing: 12px;
-            Text {
-                text: "Software Update";
-                color: #e8ecf4;
-                font-size: 15px;
-                font-weight: 600;
-            }
-            VerticalLayout {
-                spacing: 6px;
-                Text {
-                    text: root.update-msg;
-                    color: #8b96ad;
-                    font-size: 12px;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Button {
-                        text: "Close";
-                        clicked => { root.upd-later(); }
-                    }
-                }
-            }
-        }
-    }
-
-    // ================= setup wizard =================
-    if root.show-wizard : Rectangle {
-        x: 0; y: 0; width: 100%; height: 100%;
-        background: #0b0e14dd;
-
-        Rectangle {
-            x: (root.width - 620px) / 2;
-            y: (root.height - 560px) / 2;
-            width: 620px;
-            height: 560px;
-            background: #161d2c;
-            border-radius: 12px;
-            border-width: 1px;
-            border-color: #33405e;
-
-            VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
-                HorizontalLayout {
-                    Text {
-                        text: "Midnight PDM — Setup";
-                        color: #e8ecf4;
-                        font-size: 17px;
-                        font-weight: 600;
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "Close";
-                        clicked => { root.wiz-close(); }
-                    }
-                }
-                Text {
-                    text: "Connect this workstation to your pdm-server, pick a vault, choose a local folder.";
-                    color: #8b96ad;
-                    font-size: 12px;
-                }
-
-                // server & account
-                VerticalLayout {
-                    spacing: 8px;
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Text { text: "Server URL"; color: #8b96ad; width: 110px; vertical-alignment: center; }
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            text <=> root.wiz-server;
-                            placeholder-text: "https://pdm.example.com:8443";
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Text { text: "Username"; color: #8b96ad; width: 110px; vertical-alignment: center; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.wiz-user; }
-                    }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Text { text: "Password"; color: #8b96ad; width: 110px; vertical-alignment: center; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.wiz-pass; input-type: password; placeholder-text: "for web login"; }
-                    }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Text { text: "API token"; color: #8b96ad; width: 110px; vertical-alignment: center; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.wiz-token; input-type: password; placeholder-text: "daemon/CLI token"; }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Button {
-                        text: "Sign in";
-                        primary: true;
-                        enabled: !root.wiz-busy
-                            && root.wiz-server != ""
-                            && root.wiz-user != ""
-                            && (root.wiz-pass != "" || root.wiz-token != "");
-                        clicked => { root.wiz-auth(); }
-                    }
-                    if root.wiz-authed : Text {
-                        text: "✓ authenticated";
-                        color: #34d399;
-                        vertical-alignment: center;
-                    }
-                    if root.wiz-authed : Button {
-                        text: "Reload vaults";
-                        clicked => { root.wiz-fetch-vaults(); }
-                    }
-                    if root.wiz-busy : Text {
-                        text: "working…";
-                        color: #8b96ad;
-                        vertical-alignment: center;
-                    }
-                }
-
-                // vault
-                Text { text: "Vault (stored on the server — pick one or create new):"; color: #c6cede; font-size: 13px; }
-                ScrollView {
-                    height: 120px;
+                Hairline {}
+                if root.inspector-tab == 0 : ScrollView {
+                    vertical-stretch: 1;
                     VerticalLayout {
-                        for name[i] in root.vault-names : Rectangle {
-                            height: 28px;
-                            border-radius: 4px;
-                            background: i == root.vault-index ? #1b2334 : transparent;
-                            border-width: 1px;
-                            border-color: i == root.vault-index ? #3b4a6b : transparent;
-                            Text {
-                                x: 8px;
-                                text: (i == root.vault-index ? "●  " : "○  ") + name;
-                                color: i == root.vault-index ? #e8ecf4 : #9aa7bd;
-                                vertical-alignment: center;
+                        padding: 14px; spacing: 14px;
+                        Rectangle {
+                            height: 88px; background: Theme.inset; border-width: 1px; border-color: Theme.border; border-radius: 5px;
+                            if root.inspector-has-file : VerticalLayout {
+                                padding: 12px; spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 7px;
+                                    Text { text: root.inspector-lock-kind == "me" ? "◆" : root.inspector-lock-kind == "team" ? "◆" : "○"; color: root.inspector-lock-kind == "me" ? Theme.violet : root.inspector-lock-kind == "team" ? Theme.amber : Theme.green; vertical-alignment: center; }
+                                    Text { text: root.inspector-lock; color: root.inspector-lock-kind == "me" ? Theme.violet : root.inspector-lock-kind == "team" ? Theme.amber-text : Theme.secondary; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                }
+                                if root.inspector-can-lock || root.inspector-can-unlock : WorkbenchButton {
+                                    label: root.inspector-can-lock ? "Lock file" : "Unlock & Sync";
+                                    tone: root.inspector-can-unlock ? ButtonTone.primary : ButtonTone.quiet;
+                                    clicked => { root.inspector-action(); }
+                                }
                             }
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.wiz-pick(i); }
-                            }
+                        if !root.inspector-has-file : Text { text: "Select a file to inspect its path, lock and sync state."; color: Theme.muted-bright; font-size: 11px; wrap: word-wrap; x: 10px; y: 10px; width: max(0px, parent.width - 20px); height: max(0px, parent.height - 20px); }
                         }
-                        if root.vault-names.length == 0 : Text {
-                            text: "  sign in and load vaults to choose";
-                            color: #64748b;
+                        Text { text: "FILE DETAILS"; color: Theme.muted; font-size: 10px; font-weight: 600; }
+                        PropertyRow { label: "Path"; value: root.inspector-path; mono: true; }
+                        PropertyRow { label: "Version"; value: root.inspector-version; mono: true; }
+                        PropertyRow { label: "Sync state"; value: root.inspector-sync; value-color: root.inspector-sync-kind == "synced" ? Theme.green : root.inspector-sync-kind == "conflict" || root.inspector-sync-kind == "error" ? Theme.rose-text : root.inspector-sync-kind == "modified" || root.inspector-sync-kind == "syncing" ? Theme.sky-text : Theme.secondary; }
+                        if root.inspector-device != "" : PropertyRow { label: "Device"; value: root.inspector-device; }
+                        if root.inspector-expiry != "" : PropertyRow { label: "Lease"; value: root.inspector-expiry; mono: true; }
+                        if root.inspector-error != "" : Rectangle {
+                            background: #211923; border-width: 1px; border-color: #4a2938; border-radius: 5px;
+                            Text { text: root.inspector-error; color: Theme.rose-text; font-size: 11px; wrap: word-wrap; x: 10px; y: 8px; width: parent.width - 20px; height: parent.height - 16px; }
+                        }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                }
+                if root.inspector-tab == 1 : ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 12px; spacing: 6px;
+                        if root.versions.length == 0 : Text { text: root.inspector-has-file ? "Loading version history…" : "Select a file to view history."; color: Theme.muted-bright; font-size: 11px; wrap: word-wrap; }
+                        for v[i] in root.versions : Rectangle {
+                            height: 92px; background: i == 0 ? Theme.inset : Theme.canvas; border-width: 1px; border-color: Theme.hairline; border-radius: 5px;
+                            VerticalLayout {
+                                padding: 9px; spacing: 5px;
+                                HorizontalLayout {
+                                    Text { text: "v\{v.version}"; color: Theme.accent; font-family: "Monospace"; font-size: 12px; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
+                                    if i == 0 : Text { text: "LATEST"; color: Theme.green; font-size: 9px; vertical-alignment: center; }
+                                }
+                                Text { text: v.label; color: Theme.secondary-dim; font-size: 10px; wrap: word-wrap; vertical-stretch: 1; overflow: elide; }
+                                WorkbenchButton { label: "Restore this version"; enabled: root.inspector-has-file && i != 0; compact: true; clicked => { root.do-restore(v.version); } }
+                            }
                         }
                     }
                 }
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        text <=> root.wiz-new-vault;
-                        placeholder-text: "new vault name";
-                    }
-                    Button {
-                        text: "Create vault";
-                        enabled: root.wiz-authed && !root.wiz-busy;
-                        clicked => { root.wiz-create-vault(); }
-                    }
-                }
+            }
+        }
+    }
 
-                // local folder & options
-                VerticalLayout {
-                    spacing: 8px;
+    // Setup modal: three backend-wired sections/tabs, one shared form model.
+    if root.show-wizard : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%; background: #000000b3;
+        TouchArea { width: 100%; height: 100%; clicked => { } }
+        Rectangle {
+            x: (root.width - 660px) / 2; y: (root.height - 600px) / 2;
+            width: 660px; height: 600px; background: #131622;
+            border-width: 1px; border-color: Theme.border-strong; border-radius: 11px;
+            VerticalLayout {
+                spacing: 0px;
+                Rectangle {
+                    height: 58px;
                     HorizontalLayout {
-                        spacing: 12px;
-                        Text { text: "Local folder"; color: #8b96ad; width: 110px; vertical-alignment: center; }
-                        HorizontalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 6px;
-                            LineEdit {
-                                horizontal-stretch: 1;
-                                text <=> root.wiz-vault-path;
-                                placeholder-text: "/path/to/local/folder";
-                            }
-                            Button {
-                                vertical-stretch: 0;
-                                text: "…";
-                                width: 36px;
-                                clicked => { root.wiz-browse(); }
-                            }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Text { text: "Auto-lock exts"; color: #8b96ad; width: 110px; vertical-alignment: center; }
-                        LineEdit { horizontal-stretch: 1; text <=> root.wiz-exts; }
+                        padding-left: 18px; padding-right: 16px; spacing: 10px;
+                        Rectangle { width: 30px; height: 30px; background: Theme.inset; border-width: 1px; border-color: Theme.border; border-radius: 7px; Image { source: @image-url("../../../../assets/midnight-pdm-64.png"); width: 28px; height: 28px; } }
+                        Text { text: "Midnight PDM — Setup"; color: Theme.text-bright; font-size: 16px; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
+                        WorkbenchButton { label: "×"; compact: true; clicked => { root.wiz-close(); } }
                     }
                 }
-
-                Rectangle { vertical-stretch: 1; }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    Button {
-                        text: "Save & Start";
-                        primary: true;
-                        enabled: root.wiz-authed
-                            && root.vault-index >= 0
-                            && root.vault-index < root.vault-names.length
-                            && root.wiz-vault-path != "";
-                        clicked => { root.wiz-save(); }
-                    }
-                    if !root.wiz-authed : Text {
-                        text: "Sign in first — the vault list comes from the server.";
-                        color: #64748b;
-                        font-size: 12px;
-                        vertical-alignment: center;
+                Hairline {}
+                    HorizontalLayout {
+                        height: 52px; padding-left: 18px; padding-right: 18px; spacing: 8px;
+                    for tab[i] in ["Connection", "Vault & Folder", "Auto-lock"] : Rectangle {
+                        width: 112px; height: 28px;
+                        background: root.setup-tab == i ? Theme.row-selected : setup-hit.has-hover ? Theme.row-hover : transparent;
+                        border-radius: 4px;
+                        Text { text: tab; color: root.setup-tab == i ? Theme.accent : Theme.secondary-dim; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                        setup-hit := TouchArea { mouse-cursor: pointer; clicked => { root.setup-tab = i; } }
                     }
                     Rectangle { horizontal-stretch: 1; }
+                }
+                Hairline {}
+                if root.setup-tab == 0 : VerticalLayout {
+                    padding: 20px; spacing: 12px; vertical-stretch: 1;
+                    Text { text: "Connect this workstation to a PDM server."; color: Theme.secondary; font-size: 12px; }
+                    SetupField { label: "Server URL"; placeholder: "https://pdm.example.com:8443"; text <=> root.wiz-server; }
+                    SetupField { label: "Username"; text <=> root.wiz-user; }
+                    SetupField { label: "Password"; secret: true; placeholder: "for web login"; text <=> root.wiz-pass; }
+                    SetupField { label: "API token"; secret: true; placeholder: "daemon / CLI token"; text <=> root.wiz-token; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        WorkbenchButton { label: "Sign in"; tone: ButtonTone.primary; enabled: !root.wiz-busy && root.wiz-server != "" && root.wiz-user != "" && (root.wiz-pass != "" || root.wiz-token != ""); clicked => { root.wiz-auth(); } }
+                        if root.wiz-authed : Text { text: "✓ authenticated"; color: Theme.green; vertical-alignment: center; }
+                        if root.wiz-authed : WorkbenchButton { label: "Reload vaults"; clicked => { root.wiz-fetch-vaults(); } }
+                        if root.wiz-busy : Text { text: "working…"; color: Theme.secondary-dim; vertical-alignment: center; }
+                    }
+                    Text { text: root.status-msg; color: Theme.secondary-dim; font-size: 11px; wrap: word-wrap; }
+                    Rectangle { vertical-stretch: 1; }
+                }
+                if root.setup-tab == 1 : VerticalLayout {
+                    padding: 20px; spacing: 10px; vertical-stretch: 1;
+                    Text { text: "Choose a server vault and local working folder."; color: Theme.secondary; font-size: 12px; }
+                    Text { text: "VAULTS"; color: Theme.muted; font-size: 10px; font-weight: 600; }
+                    Rectangle {
+                        vertical-stretch: 1; background: Theme.inset; border-width: 1px; border-color: Theme.border; border-radius: 5px;
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 8px; spacing: 4px;
+                                for name[i] in root.vault-names : Rectangle {
+                                    height: 34px; background: i == root.vault-index ? Theme.row-selected : vault-hit.has-hover ? Theme.row-hover : transparent; border-radius: 4px;
+                                    Text { text: (i == root.vault-index ? "●  " : "○  ") + name; color: i == root.vault-index ? Theme.text : Theme.secondary; x: 10px; width: max(0px, parent.width - 20px); vertical-alignment: center; }
+                                    vault-hit := TouchArea { mouse-cursor: pointer; clicked => { root.wiz-pick(i); } }
+                                }
+                        if root.vault-names.length == 0 : Text { text: "Sign in and load vaults to choose."; color: Theme.muted-bright; }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding: 2px; spacing: 10px;
+                        LineEdit { text <=> root.wiz-new-vault; horizontal-stretch: 1; placeholder-text: "new vault name"; }
+                        WorkbenchButton { label: "Create vault"; enabled: root.wiz-authed && !root.wiz-busy; clicked => { root.wiz-create-vault(); } }
+                    }
+                    SetupField { label: "Local folder"; text <=> root.wiz-vault-path; placeholder: "/path/to/local/folder"; browse: true; browse-clicked => { root.wiz-browse(); } }
+                }
+                if root.setup-tab == 2 : VerticalLayout {
+                    padding: 20px; spacing: 12px; vertical-stretch: 1;
+                    Text { text: "New files with these extensions will be checked out automatically."; color: Theme.secondary; font-size: 12px; wrap: word-wrap; }
+                    Text { text: "AUTO-LOCK EXTENSIONS"; color: Theme.muted; font-size: 10px; font-weight: 600; }
+                    LineEdit { text <=> root.wiz-exts; placeholder-text: ".sldprt,.sldasm,.slddrw"; }
+                    Text { text: "Separate extensions with commas. Existing files are never auto-locked because they were edited or synced."; color: Theme.muted-bright; font-size: 11px; wrap: word-wrap; }
+                    Rectangle { vertical-stretch: 1; }
+                }
+                Hairline {}
+                HorizontalLayout {
+                    height: 58px; padding-left: 18px; padding-right: 18px; spacing: 8px;
+                    Text { text: root.status-msg; color: Theme.secondary-dim; font-size: 10px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                    WorkbenchButton { label: "Cancel"; clicked => { root.wiz-close(); } }
+                    WorkbenchButton { label: "Save & Start"; tone: ButtonTone.primary; enabled: root.wiz-authed && root.vault-index >= 0 && root.vault-index < root.vault-names.length && root.wiz-vault-path != ""; clicked => { root.wiz-save(); } }
+                }
+            }
+        }
+    }
+
+    // History/restore modal.
+    if root.show-history-modal && root.history-title != "" : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%; background: #000000b3;
+        TouchArea { width: 100%; height: 100%; clicked => { } }
+        Rectangle {
+            x: (root.width - 580px) / 2; y: (root.height - 500px) / 2;
+            width: 580px; height: 500px; background: #131622; border-width: 1px; border-color: Theme.border-strong; border-radius: 10px;
+            VerticalLayout {
+                spacing: 0px;
+                HorizontalLayout {
+                    height: 56px; padding-left: 18px; padding-right: 16px; spacing: 10px;
+                    Text { text: "Version history"; color: Theme.text-bright; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                    Text { text: root.history-title; color: Theme.muted-bright; font-size: 10px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                    WorkbenchButton { label: "×"; compact: true; clicked => { root.do-close-history(); } }
+                }
+                Hairline {}
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 12px; spacing: 6px;
+                        if root.versions.length == 0 : Text { text: "No versions available."; color: Theme.muted-bright; }
+                        for v[i] in root.versions : Rectangle {
+                            height: 72px; background: i == 0 ? Theme.inset : Theme.canvas; border-width: 1px; border-color: Theme.hairline; border-radius: 5px;
+                            HorizontalLayout {
+                                padding: 10px; spacing: 10px;
+                                Text { text: "v\{v.version}"; color: Theme.accent; font-family: "Monospace"; font-size: 13px; width: 48px; vertical-alignment: center; }
+                                Text { text: v.label; color: Theme.secondary; font-size: 11px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                WorkbenchButton { label: "Restore"; enabled: i != 0; clicked => { root.do-restore(v.version); } }
+                            }
+                        }
+                    }
+                }
+                Hairline {}
+                HorizontalLayout { height: 50px; padding-left: 16px; padding-right: 16px; Rectangle { horizontal-stretch: 1; } WorkbenchButton { label: "Close"; clicked => { root.do-close-history(); } } }
+            }
+        }
+    }
+
+    // Software update modal retains the existing update/download callbacks.
+    if root.show-update : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%; background: #000000b3;
+        TouchArea { width: 100%; height: 100%; clicked => { } }
+        Rectangle {
+            x: (root.width - 460px) / 2; y: (root.height - 300px) / 2;
+            width: 460px; height: 300px; background: #131622; border-width: 1px; border-color: Theme.border-strong; border-radius: 10px;
+            VerticalLayout {
+                padding: 20px; spacing: 14px;
+                HorizontalLayout {
+                    Rectangle { width: 36px; height: 36px; background: Theme.inset; border-width: 1px; border-color: Theme.border; border-radius: 8px; Image { source: @image-url("../../../../assets/midnight-pdm-64.png"); width: 34px; height: 34px; } }
+                    Text { text: "Software Update"; color: Theme.text-bright; font-size: 16px; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
+                    WorkbenchButton { label: "×"; compact: true; clicked => { root.upd-later(); } }
+                }
+                Hairline {}
+                Text { text: root.update-tag != "" ? "Version \{root.update-tag} is available" : root.update-msg; color: Theme.secondary; font-size: 13px; }
+                Text { text: root.update-tag != "" ? root.update-url : "Midnight PDM desktop client"; color: Theme.muted-bright; font-size: 10px; wrap: word-wrap; vertical-stretch: 1; }
+                if root.update-downloading : Text { text: root.update-msg; color: Theme.sky-text; font-size: 11px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    if root.update-tag != "" : WorkbenchButton { label: "Download & Install"; tone: ButtonTone.primary; enabled: !root.update-downloading; clicked => { root.upd-download(); } }
+                    if root.update-tag == "" : WorkbenchButton { label: "Check again"; clicked => { root.do-check-updates(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    WorkbenchButton { label: "Close"; clicked => { root.upd-later(); } }
+                }
+            }
+        }
+    }
+
+    // Explicit confirmation before calling the existing destructive ResetVault IPC action.
+    if root.show-reset-confirm : Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%; background: #000000b3;
+        TouchArea { width: 100%; height: 100%; clicked => { } }
+        Rectangle {
+            x: (root.width - 440px) / 2; y: (root.height - 220px) / 2;
+            width: 440px; height: 220px; background: #131622; border-width: 1px; border-color: Theme.border-strong; border-radius: 10px;
+            VerticalLayout {
+                padding: 20px; spacing: 12px;
+                Text { text: "Reset local vault?"; color: Theme.rose-text; font-size: 15px; font-weight: 600; }
+                Text { text: "Reset & Pull deletes local vault files and downloads the server copy. Unsynced local changes can be lost."; color: Theme.secondary; font-size: 12px; wrap: word-wrap; vertical-stretch: 1; }
+                HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; }
+                    WorkbenchButton { label: "Cancel"; clicked => { root.show-reset-confirm = false; } }
+                    WorkbenchButton { label: "Reset & Pull"; tone: ButtonTone.danger; clicked => { root.reset-confirmed(); } }
                 }
             }
         }

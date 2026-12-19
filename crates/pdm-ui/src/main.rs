@@ -18,6 +18,14 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[derive(Clone, Copy)]
+struct FileViewFilter<'a> {
+    nav: i32,
+    status: i32,
+    folder: &'a str,
+    extension: &'a str,
+}
+
 // ---------- pure helpers ----------
 
 /// Split a comma-separated extension list, trimming blanks and deduplicating
@@ -49,9 +57,67 @@ fn status_icon(state: SyncState) -> &'static str {
 /// empty when unlocked.
 fn lock_label(is_locked_by_me: bool, locked_by_user: Option<&str>) -> String {
     if is_locked_by_me {
-        "me".to_string()
+        "Locked by you".to_string()
     } else {
-        locked_by_user.unwrap_or_default().to_string()
+        locked_by_user
+            .map(|user| format!("Locked by {user}"))
+            .unwrap_or_else(|| "Available".to_string())
+    }
+}
+
+fn lock_kind(is_locked_by_me: bool, locked_by_user: Option<&str>) -> &'static str {
+    if is_locked_by_me {
+        "me"
+    } else if locked_by_user.is_some() {
+        "team"
+    } else {
+        "available"
+    }
+}
+
+fn sync_label(state: SyncState) -> (&'static str, &'static str) {
+    match state {
+        SyncState::Synced => ("Synced", "synced"),
+        SyncState::LocalModified => ("Modified", "modified"),
+        SyncState::Syncing => ("Syncing", "syncing"),
+        SyncState::Conflict => ("Conflict", "conflict"),
+        SyncState::LockedOther => ("Locked", "locked"),
+        SyncState::Error => ("Error", "error"),
+        SyncState::Unknown => ("Unknown", "unknown"),
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn file_extension(path: &str) -> String {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| "FILE".into())
+}
+
+fn format_timestamp(timestamp: i64) -> String {
+    use std::time::{Duration, UNIX_EPOCH};
+    let Ok(timestamp) = u64::try_from(timestamp) else {
+        return "unknown time".into();
+    };
+    let Ok(duration) = UNIX_EPOCH.elapsed() else {
+        return "unknown time".into();
+    };
+    let now = duration.as_secs();
+    if timestamp > now {
+        return "just now".into();
+    }
+    let mins = Duration::from_secs(now - timestamp).as_secs() / 60;
+    if mins < 60 {
+        format!("{mins}m ago")
+    } else if mins < 24 * 60 {
+        format!("{}h ago", mins / 60)
+    } else {
+        format!("{}d ago", mins / (24 * 60))
     }
 }
 
@@ -62,6 +128,14 @@ fn matches_filter(path: &str, filter_lower: &str) -> bool {
 
 fn file_folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+fn top_level_folder(path: &str) -> &str {
+    file_folder(path).split('/').next().unwrap_or("")
+}
+
+fn matches_folder_filter(path: &str, folder: &str) -> bool {
+    folder.is_empty() || top_level_folder(path) == folder
 }
 
 fn shift_selection_range(visible: &[String], anchor: &str, target: &str) -> Option<Vec<String>> {
@@ -80,11 +154,36 @@ fn grouped_file_rows(
     filter_lower: &str,
     expanded: &std::collections::HashSet<String>,
     selected_paths: &[String],
+    filter: FileViewFilter<'_>,
 ) -> Vec<FileRow> {
     let mut groups: std::collections::BTreeMap<&str, Vec<&FileStatusDto>> =
         std::collections::BTreeMap::new();
     for status in statuses {
-        if matches_filter(&status.path, filter_lower) {
+        let nav_match = match filter.nav {
+            1 => status.is_locked_by_me || status.locked_by_user.is_some(),
+            2 => matches!(
+                status.sync_state,
+                SyncState::LocalModified | SyncState::Syncing | SyncState::Error
+            ),
+            3 => status.sync_state == SyncState::Conflict,
+            _ => true,
+        };
+        let status_match = match filter.status {
+            1 => status.is_locked_by_me,
+            2 => status.locked_by_user.is_some() && !status.is_locked_by_me,
+            3 => matches!(
+                status.sync_state,
+                SyncState::LocalModified | SyncState::Syncing
+            ),
+            4 => status.sync_state == SyncState::Conflict,
+            _ => true,
+        };
+        if nav_match
+            && status_match
+            && matches_folder_filter(&status.path, filter.folder)
+            && (filter.extension.is_empty() || file_extension(&status.path) == filter.extension)
+            && matches_filter(&status.path, filter_lower)
+        {
             groups
                 .entry(file_folder(&status.path))
                 .or_default()
@@ -99,26 +198,52 @@ fn grouped_file_rows(
         rows.push(FileRow {
             icon: (if is_expanded { "▾" } else { "▸" }).into(),
             version: format!("{} files", files.len()).into(),
-            lock: "".into(),
+            lock: format!(
+                "{} locked · {} modified",
+                files
+                    .iter()
+                    .filter(|f| f.is_locked_by_me || f.locked_by_user.is_some())
+                    .count(),
+                files
+                    .iter()
+                    .filter(|f| f.sync_state == SyncState::LocalModified)
+                    .count()
+            )
+            .into(),
+            lock_kind: "available".into(),
+            sync: "".into(),
+            sync_kind: "".into(),
             path: if folder.is_empty() {
                 "Vault root"
             } else {
                 folder
             }
             .into(),
+            name: "".into(),
             folder: folder_key.clone().into(),
+            extension: "".into(),
             is_folder: true,
             is_selected: false,
         });
         if is_expanded {
-            rows.extend(files.into_iter().map(|status| FileRow {
-                icon: status_icon(status.sync_state).into(),
-                version: status.version.to_string().into(),
-                lock: lock_label(status.is_locked_by_me, status.locked_by_user.as_deref()).into(),
-                path: status.path.clone().into(),
-                folder: folder_key.clone().into(),
-                is_folder: false,
-                is_selected: selected_paths.iter().any(|path| path == &status.path),
+            rows.extend(files.into_iter().map(|status| {
+                let (sync, sync_kind) = sync_label(status.sync_state);
+                FileRow {
+                    icon: status_icon(status.sync_state).into(),
+                    version: format!("v{}", status.version).into(),
+                    lock: lock_label(status.is_locked_by_me, status.locked_by_user.as_deref())
+                        .into(),
+                    lock_kind: lock_kind(status.is_locked_by_me, status.locked_by_user.as_deref())
+                        .into(),
+                    sync: sync.into(),
+                    sync_kind: sync_kind.into(),
+                    path: status.path.clone().into(),
+                    name: file_name(&status.path).into(),
+                    folder: folder_key.clone().into(),
+                    extension: file_extension(&status.path).into(),
+                    is_folder: false,
+                    is_selected: selected_paths.iter().any(|path| path == &status.path),
+                }
             }));
         }
     }
@@ -138,11 +263,21 @@ struct PdmApp {
     expanded_folders: std::collections::HashSet<String>,
     daemon: Option<DaemonStatusDto>,
     show_history_for: Option<String>,
+    show_history_modal: bool,
     versions: Vec<VersionEntryDto>,
     status_msg: String,
+    sync_summary: String,
+    vault_name: String,
     filter: String,
     selected: Vec<String>,
     selection_anchor: Option<String>,
+    nav_filter: i32,
+    status_filter: i32,
+    folder_filter: String,
+    extension_filter: String,
+    inspector_open: bool,
+    inspector_tab: i32,
+    show_reset_confirm: bool,
     wiz_server: String,
     wiz_token: String,
     wiz_pass: String,
@@ -208,11 +343,21 @@ impl PdmApp {
             expanded_folders: std::collections::HashSet::from([String::new()]),
             daemon: None,
             show_history_for: None,
+            show_history_modal: false,
             versions: vec![],
             status_msg: String::new(),
+            sync_summary: String::new(),
+            vault_name: "Vault".into(),
             filter: String::new(),
             selected: Vec::new(),
             selection_anchor: None,
+            nav_filter: 0,
+            status_filter: 0,
+            folder_filter: String::new(),
+            extension_filter: String::new(),
+            inspector_open: true,
+            inspector_tab: 0,
+            show_reset_confirm: false,
             wiz_server,
             wiz_token,
             wiz_pass: String::new(),
@@ -251,9 +396,21 @@ impl PdmApp {
         while let Ok(msg) = self.inbox.try_recv() {
             self.dirty = true;
             match msg {
-                UiMsg::Statuses(v) => self.statuses = v,
+                UiMsg::Statuses(v) => {
+                    self.statuses = v;
+                    self.selected
+                        .retain(|path| self.statuses.iter().any(|status| &status.path == path));
+                }
                 UiMsg::DaemonStatus(s) => {
                     self.daemon_seen = s.running;
+                    if let Some(path) = &s.vault_path {
+                        if let Some(name) = std::path::Path::new(path)
+                            .file_name()
+                            .and_then(std::ffi::OsStr::to_str)
+                        {
+                            self.vault_name = name.to_string();
+                        }
+                    }
                     self.daemon = Some(s);
                 }
                 UiMsg::LockResult(b) => {
@@ -283,6 +440,15 @@ impl PdmApp {
                     );
                     if !s.errors.is_empty() {
                         self.status_msg.push_str(&format!(" — {}", s.errors[0]));
+                    }
+                    self.sync_summary = format!(
+                        "{} committed · {} conflicts · {} errors",
+                        s.committed,
+                        s.conflicts,
+                        s.errors.len()
+                    );
+                    if let Some(d) = &self.daemon {
+                        self.daemon_seen = d.running;
                     }
                     self.refresh_all();
                 }
@@ -356,9 +522,156 @@ impl PdmApp {
         self.selected.clone()
     }
 
+    fn visible_statuses(&self) -> Vec<&FileStatusDto> {
+        self.statuses
+            .iter()
+            .filter(|status| {
+                matches_filter(&status.path, &self.filter.to_lowercase())
+                    && matches_folder_filter(&status.path, &self.folder_filter)
+                    && (self.extension_filter.is_empty()
+                        || file_extension(&status.path) == self.extension_filter)
+                    && match self.nav_filter {
+                        1 => status.is_locked_by_me || status.locked_by_user.is_some(),
+                        2 => matches!(
+                            status.sync_state,
+                            SyncState::LocalModified | SyncState::Syncing | SyncState::Error
+                        ),
+                        3 => status.sync_state == SyncState::Conflict,
+                        _ => true,
+                    }
+                    && match self.status_filter {
+                        1 => status.is_locked_by_me,
+                        2 => status.locked_by_user.is_some() && !status.is_locked_by_me,
+                        3 => matches!(
+                            status.sync_state,
+                            SyncState::LocalModified | SyncState::Syncing
+                        ),
+                        4 => status.sync_state == SyncState::Conflict,
+                        _ => true,
+                    }
+            })
+            .collect()
+    }
+
+    fn sync_inspector(&self) {
+        let selected = self
+            .selected
+            .first()
+            .and_then(|path| self.statuses.iter().find(|status| &status.path == path));
+        let Some(status) = selected else {
+            self.ui.set_inspector_has_file(false);
+            self.ui.set_inspector_name("Select a file".into());
+            self.ui.set_inspector_extension("FILE".into());
+            self.ui.set_inspector_path("".into());
+            self.ui.set_inspector_version("—".into());
+            self.ui.set_inspector_lock("Available".into());
+            self.ui.set_inspector_lock_kind("available".into());
+            self.ui.set_inspector_sync("Unknown".into());
+            self.ui.set_inspector_sync_kind("unknown".into());
+            self.ui.set_inspector_device("".into());
+            self.ui.set_inspector_expiry("".into());
+            self.ui.set_inspector_error("".into());
+            self.ui.set_inspector_can_lock(false);
+            self.ui.set_inspector_can_unlock(false);
+            return;
+        };
+        let (sync, sync_kind) = sync_label(status.sync_state);
+        let locked_by = lock_label(status.is_locked_by_me, status.locked_by_user.as_deref());
+        let selected_name = file_name(&status.path);
+        self.ui.set_inspector_has_file(true);
+        self.ui.set_inspector_name(selected_name.into());
+        self.ui
+            .set_inspector_extension(file_extension(&status.path).into());
+        self.ui.set_inspector_path(status.path.clone().into());
+        self.ui
+            .set_inspector_version(format!("v{}", status.version).into());
+        self.ui.set_inspector_lock(locked_by.into());
+        self.ui.set_inspector_lock_kind(
+            lock_kind(status.is_locked_by_me, status.locked_by_user.as_deref()).into(),
+        );
+        self.ui.set_inspector_sync(sync.into());
+        self.ui.set_inspector_sync_kind(sync_kind.into());
+        self.ui
+            .set_inspector_device(status.locked_by_device.clone().unwrap_or_default().into());
+        self.ui.set_inspector_expiry(
+            status
+                .lock_expires_at
+                .map(format_timestamp)
+                .unwrap_or_default()
+                .into(),
+        );
+        self.ui
+            .set_inspector_error(status.last_error.clone().unwrap_or_default().into());
+        self.ui
+            .set_inspector_can_lock(!status.is_locked_by_me && status.locked_by_user.is_none());
+        self.ui.set_inspector_can_unlock(status.is_locked_by_me);
+    }
+
+    fn show_history(&mut self, path: String, modal: bool) {
+        self.show_history_for = Some(path.clone());
+        self.show_history_modal = modal;
+        self.versions.clear();
+        self.ipc.call(Request::GetVersionHistory { path });
+        self.dirty = true;
+    }
+
+    fn view_changed(&mut self, filter: i32) {
+        if filter >= 10 {
+            self.nav_filter = 0;
+            self.status_filter = filter - 10;
+        } else {
+            self.nav_filter = filter;
+            self.status_filter = 0;
+        }
+        self.dirty = true;
+    }
+
+    fn folder_jump(&mut self, folder: SharedString) {
+        self.folder_filter = folder.to_string();
+        self.dirty = true;
+    }
+
+    fn extension_changed(&mut self, index: i32) {
+        self.extension_filter = self
+            .extension_names()
+            .get(index.saturating_sub(1) as usize)
+            .cloned()
+            .unwrap_or_default();
+        self.dirty = true;
+    }
+
+    fn extension_names(&self) -> Vec<String> {
+        self.statuses
+            .iter()
+            .map(|status| file_extension(&status.path))
+            .filter(|ext| ext != "FILE")
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn inspector_action(&mut self) {
+        let Some(path) = self.selected.first().cloned() else {
+            return;
+        };
+        if self
+            .statuses
+            .iter()
+            .any(|s| s.path == path && s.is_locked_by_me)
+        {
+            self.row_unlock(path.into());
+        } else {
+            self.row_lock(path.into());
+        }
+    }
+
     /// Pull two-way wizard/filter inputs from the Slint model into Rust state.
     fn pull_inputs(&mut self) {
-        self.filter = self.ui.get_filter_text().to_string();
+        let filter = self.ui.get_filter_text().to_string();
+        if self.filter != filter {
+            self.filter = filter;
+            self.dirty = true;
+        }
         self.wiz_server = self.ui.get_wiz_server().to_string();
         self.wiz_user = self.ui.get_wiz_user().to_string();
         self.wiz_pass = self.ui.get_wiz_pass().to_string();
@@ -370,6 +683,12 @@ impl PdmApp {
         if idx >= 0 {
             self.wiz_vault_sel = idx as usize;
         }
+        self.nav_filter = self.ui.get_nav_filter();
+        self.status_filter = self.ui.get_status_filter();
+        self.inspector_open = self.ui.get_inspector_open();
+        self.inspector_tab = self.ui.get_inspector_tab();
+        self.show_reset_confirm = self.ui.get_show_reset_confirm();
+        self.show_wizard = self.ui.get_show_wizard();
     }
 
     /// Push all visible state into the Slint model.
@@ -377,16 +696,11 @@ impl PdmApp {
         // header
         let (dtext, dok, vtext, pending) = match &self.daemon {
             Some(d) => (
-                format!(
-                    "{} · {} · pending: {}",
-                    if d.running {
-                        "● daemon"
-                    } else {
-                        "○ daemon"
-                    },
-                    d.vault_path.clone().unwrap_or_default(),
-                    d.pending_actions
-                ),
+                if d.running {
+                    "daemon ready".to_string()
+                } else {
+                    "daemon offline".to_string()
+                },
                 d.running,
                 String::new(),
                 d.pending_actions,
@@ -396,12 +710,153 @@ impl PdmApp {
         self.ui.set_daemon_text(dtext.into());
         self.ui.set_daemon_ok(dok);
         self.ui.set_vault_text(vtext.into());
-        self.ui.set_pending_count(pending as i32);
+        let dirty_files = self
+            .statuses
+            .iter()
+            .filter(|status| {
+                matches!(
+                    status.sync_state,
+                    SyncState::LocalModified | SyncState::Syncing | SyncState::Error
+                )
+            })
+            .count();
+        self.ui.set_pending_count((pending + dirty_files) as i32);
         self.ui.set_status_msg(self.status_msg.clone().into());
         self.ui.set_filter_text(self.filter.clone().into());
         self.ui
             .set_selected_path(self.selected.first().cloned().unwrap_or_default().into());
         self.ui.set_selected_count(self.selected.len() as i32);
+        let selected_statuses: Vec<_> = self
+            .selected
+            .iter()
+            .filter_map(|path| self.statuses.iter().find(|status| &status.path == path))
+            .collect();
+        let selectable = selected_statuses.len();
+        self.ui.set_selection_can_lock(
+            selectable > 0
+                && selected_statuses
+                    .iter()
+                    .all(|status| !status.is_locked_by_me && status.locked_by_user.is_none()),
+        );
+        self.ui.set_selection_can_unlock(
+            selectable > 0
+                && selected_statuses
+                    .iter()
+                    .all(|status| status.is_locked_by_me),
+        );
+        self.ui
+            .set_selection_can_history(self.selected.len() == 1 && selectable == 1);
+        self.ui.set_nav_filter(self.nav_filter);
+        self.ui.set_status_filter(self.status_filter);
+        self.ui.set_folder_label(
+            if self.folder_filter.is_empty() {
+                "All Vault Files"
+            } else {
+                &self.folder_filter
+            }
+            .into(),
+        );
+        self.ui.set_inspector_open(self.inspector_open);
+        self.ui.set_inspector_tab(self.inspector_tab);
+        self.ui.set_show_reset_confirm(self.show_reset_confirm);
+        self.ui.set_show_history_modal(self.show_history_modal);
+        let folders: Vec<String> = self
+            .statuses
+            .iter()
+            .map(|s| top_level_folder(&s.path).to_string())
+            .filter(|f| !f.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let folder_counts: Vec<i32> = folders
+            .iter()
+            .map(|folder| {
+                self.statuses
+                    .iter()
+                    .filter(|s| top_level_folder(&s.path) == folder)
+                    .count() as i32
+            })
+            .collect();
+        self.ui.set_folders(ModelRc::new(VecModel::from(
+            folders
+                .iter()
+                .cloned()
+                .map(SharedString::from)
+                .collect::<Vec<_>>(),
+        )));
+        self.ui
+            .set_folder_counts(ModelRc::new(VecModel::from(folder_counts)));
+        let extension_names = self.extension_names();
+        let extensions = std::iter::once(SharedString::from("All types"))
+            .chain(
+                extension_names
+                    .iter()
+                    .map(|ext| SharedString::from(format!(".{ext}"))),
+            )
+            .collect::<Vec<_>>();
+        self.ui
+            .set_extensions(ModelRc::new(VecModel::from(extensions)));
+        let display_extension_index = if self.extension_filter.is_empty() {
+            0
+        } else {
+            extension_names
+                .iter()
+                .position(|ext| ext == &self.extension_filter)
+                .map_or(0, |index| index as i32 + 1)
+        };
+        self.ui.set_display_extension_index(display_extension_index);
+        self.ui.set_file_count(self.statuses.len() as i32);
+        self.ui
+            .set_visible_count(self.visible_statuses().len() as i32);
+        self.ui
+            .set_lock_count(self.statuses.iter().filter(|s| s.is_locked_by_me).count() as i32);
+        self.ui.set_team_lock_count(
+            self.statuses
+                .iter()
+                .filter(|s| s.locked_by_user.is_some() && !s.is_locked_by_me)
+                .count() as i32,
+        );
+        self.ui.set_modified_count(
+            self.statuses
+                .iter()
+                .filter(|s| s.sync_state == SyncState::LocalModified)
+                .count() as i32,
+        );
+        self.ui.set_conflict_count(
+            self.statuses
+                .iter()
+                .filter(|s| s.sync_state == SyncState::Conflict)
+                .count() as i32,
+        );
+        let vault_path = self
+            .daemon
+            .as_ref()
+            .and_then(|d| d.vault_path.clone())
+            .unwrap_or_default();
+        self.ui.set_local_folder_name(
+            std::path::Path::new(&vault_path)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or(&vault_path)
+                .into(),
+        );
+        self.ui.set_vault_name(self.vault_name.clone().into());
+        self.ui.set_auto_lock_summary(
+            if self.cfg.auto_lock_extensions.is_empty() {
+                "Disabled".to_string()
+            } else {
+                self.cfg.auto_lock_extensions.join(" · ")
+            }
+            .into(),
+        );
+        self.ui.set_sync_summary(
+            if self.sync_summary.is_empty() {
+                self.status_msg.clone()
+            } else {
+                self.sync_summary.clone()
+            }
+            .into(),
+        );
         // two-way wizard fields: pull_inputs() ran first this poll, so
         // pushing back is a no-op unless state changed (e.g. authed token)
         self.ui.set_wiz_server(self.wiz_server.clone().into());
@@ -419,8 +874,15 @@ impl PdmApp {
             &filter,
             &self.expanded_folders,
             &self.selected,
+            FileViewFilter {
+                nav: self.nav_filter,
+                status: self.status_filter,
+                folder: &self.folder_filter,
+                extension: &self.extension_filter,
+            },
         );
         self.ui.set_files(ModelRc::new(VecModel::from(rows)));
+        self.sync_inspector();
 
         // wizard
         self.ui.set_show_wizard(self.show_wizard);
@@ -445,7 +907,15 @@ impl PdmApp {
                     .versions
                     .iter()
                     .map(|v| VersionRow {
-                        label: format!("{} B — {} — {}", v.file_size, v.author, v.comment).into(),
+                        label: format!(
+                            "{}  ·  {} B  ·  {}  ·  {}  ·  {}",
+                            format_timestamp(v.created_at),
+                            v.file_size,
+                            v.author,
+                            v.comment,
+                            v.file_hash.get(..12).unwrap_or(&v.file_hash)
+                        )
+                        .into(),
                         version: v.version as i32,
                     })
                     .collect();
@@ -510,6 +980,7 @@ impl PdmApp {
     }
 
     fn do_reset(&mut self) {
+        self.show_reset_confirm = false;
         self.ipc.call(Request::ResetVault);
     }
 
@@ -533,17 +1004,16 @@ impl PdmApp {
 
     fn do_close_history(&mut self) {
         self.show_history_for = None;
+        self.show_history_modal = false;
         self.versions.clear();
         self.dirty = true;
     }
 
     fn row_clicked(&mut self, path: SharedString, shift: bool) {
         let path = path.to_string();
-        let filter = self.filter.to_lowercase();
         let visible: Vec<_> = self
-            .statuses
-            .iter()
-            .filter(|status| matches_filter(&status.path, &filter))
+            .visible_statuses()
+            .into_iter()
             .map(|status| status.path.clone())
             .collect();
         let range = if shift {
@@ -557,6 +1027,17 @@ impl PdmApp {
             self.selected = range;
         } else {
             self.selected = vec![path.clone()];
+            self.selection_anchor = Some(path);
+        }
+        self.dirty = true;
+    }
+
+    fn row_selection_toggle(&mut self, path: SharedString) {
+        let path = path.to_string();
+        if let Some(index) = self.selected.iter().position(|selected| selected == &path) {
+            self.selected.remove(index);
+        } else {
+            self.selected.push(path.clone());
             self.selection_anchor = Some(path);
         }
         self.dirty = true;
@@ -588,9 +1069,7 @@ impl PdmApp {
         let p = path.to_string();
         self.selected = vec![p.clone()];
         self.selection_anchor = Some(p.clone());
-        self.show_history_for = Some(p.clone());
-        self.versions.clear();
-        self.ipc.call(Request::GetVersionHistory { path: p });
+        self.show_history(p, true);
         self.dirty = true;
     }
 
@@ -754,10 +1233,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.borrow_mut().row_clicked(path, shift);
         });
     }
+    wire!(on_row_selection_toggle, row_selection_toggle, SharedString);
     wire!(on_row_lock, row_lock, SharedString);
     wire!(on_row_unlock, row_unlock, SharedString);
     wire!(on_row_history, row_history, SharedString);
     wire!(on_row_folder_toggle, row_folder_toggle, SharedString);
+    wire!(on_view_changed, view_changed, i32);
+    wire!(on_extension_changed, extension_changed, i32);
+    wire!(on_folder_jump, folder_jump, SharedString);
+    wire!(on_inspector_action, inspector_action);
+    wire!(on_reset_confirmed, do_reset);
+    {
+        let app = app.clone();
+        ui.on_inspector_history(move |path: SharedString| {
+            let mut app = app.borrow_mut();
+            app.show_history(path.to_string(), false);
+        });
+    }
     wire!(on_do_setup, do_setup);
     wire!(on_wiz_close, wiz_close);
     wire!(on_wiz_browse, wiz_browse);
@@ -864,9 +1356,9 @@ mod tests {
 
     #[test]
     fn lock_label_prefers_own_lock_then_owner() {
-        assert_eq!(lock_label(true, Some("someone-else")), "me");
-        assert_eq!(lock_label(false, Some("alice")), "alice");
-        assert_eq!(lock_label(false, None), "");
+        assert_eq!(lock_label(true, Some("someone-else")), "Locked by you");
+        assert_eq!(lock_label(false, Some("alice")), "Locked by alice");
+        assert_eq!(lock_label(false, None), "Available");
     }
 
     #[test]
@@ -913,11 +1405,18 @@ mod tests {
         ];
         let expanded = std::collections::HashSet::from([String::new()]);
         let selected = vec!["Parts/Plate.sldprt".to_string()];
-        let collapsed_rows = grouped_file_rows(&statuses, "", &expanded, &selected);
+        let all_files = FileViewFilter {
+            nav: 0,
+            status: 0,
+            folder: "",
+            extension: "",
+        };
+        let collapsed_rows = grouped_file_rows(&statuses, "", &expanded, &selected, all_files);
         assert_eq!(collapsed_rows.len(), 3);
         assert!(collapsed_rows.iter().filter(|row| row.is_folder).count() == 2);
 
-        let filtered_rows = grouped_file_rows(&statuses, "bracket", &expanded, &selected);
+        let filtered_rows =
+            grouped_file_rows(&statuses, "bracket", &expanded, &selected, all_files);
         assert_eq!(filtered_rows.len(), 2);
         assert!(filtered_rows[0].is_folder);
         assert_eq!(filtered_rows[1].path, "Parts/Bracket.sldprt");
@@ -939,5 +1438,35 @@ mod tests {
             Some(paths[0..=2].to_vec())
         );
         assert_eq!(shift_selection_range(&paths, "missing", "a.txt"), None);
+    }
+
+    #[test]
+    fn folder_quick_jump_matches_immediate_parent_folder() {
+        assert!(matches_folder_filter("Parts/Bracket.sldprt", "Parts"));
+        assert!(!matches_folder_filter("Assemblies/Main.sldasm", "Parts"));
+        assert!(matches_folder_filter("Parts/Sub/Bracket.sldprt", "Parts"));
+        assert!(matches_folder_filter("Parts/Bracket.sldprt", ""));
+    }
+
+    #[test]
+    fn lock_kinds_and_extension_labels_use_only_path_metadata() {
+        assert_eq!(lock_kind(true, Some("other")), "me");
+        assert_eq!(lock_kind(false, Some("alice")), "team");
+        assert_eq!(lock_kind(false, None), "available");
+        assert_eq!(file_extension("Parts/Bracket.SLDPRT"), "SLDPRT");
+        assert_eq!(file_extension("README"), "FILE");
+    }
+
+    #[test]
+    fn hierarchical_paths_belong_to_their_top_level_folder_jump() {
+        assert_eq!(
+            top_level_folder("Assemblies/Sub/Frame.sldprt"),
+            "Assemblies"
+        );
+        assert!(matches_folder_filter(
+            "Assemblies/Sub/Frame.sldprt",
+            "Assemblies"
+        ));
+        assert!(!matches_folder_filter("Parts/Bracket.sldprt", "Assemblies"));
     }
 }
