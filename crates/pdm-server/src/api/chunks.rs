@@ -11,20 +11,50 @@ use std::collections::HashMap;
 use std::io::Read;
 
 use super::dto::{MissingChunksReq, MissingChunksResp};
-use super::{err, not_found, require_writer, AppState, AuthUser};
+use super::{
+    err, is_admin, not_found, readable_vault, require_writer, writable_vault, AppState, AuthUser,
+};
+use serde::Deserialize;
 
 /// Maximum wire/stored size of one chunk body.
 const MAX_CHUNK_BODY: usize = 64 * 1024 * 1024;
 /// Maximum decompressed raw size of one chunk (guards against zstd bombs).
 const MAX_CHUNK_RAW: u64 = 64 * 1024 * 1024;
 
+fn chunk_upload_vault(
+    state: &AppState,
+    auth: &AuthUser,
+    vault: Option<&str>,
+) -> Result<Option<String>, (StatusCode, String)> {
+    if let Some(vault) = vault {
+        return writable_vault(state, &auth.0, vault).map(Some);
+    }
+    // Older daemons omit the vault from chunk requests.
+    require_writer(&auth.0)?;
+    if !state.db.can_write_any_vault(&auth.0.id).map_err(err)? {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "vault editor permission required".into(),
+        ));
+    }
+    Ok(None)
+}
+
 /// Return the subset of requested chunk hashes not yet stored.
 pub async fn missing_chunks(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Json(req): Json<MissingChunksReq>,
 ) -> Result<Json<MissingChunksResp>, (StatusCode, String)> {
-    let missing = state.db.missing_chunks(&req.hashes).map_err(err)?;
+    let vault = chunk_upload_vault(&state, &auth, req.vault_id.as_deref())?;
+    let missing = if is_admin(&auth.0) {
+        state.db.missing_chunks(&req.hashes)
+    } else {
+        state
+            .db
+            .missing_chunks_for_writer(&auth.0.id, vault.as_deref(), &req.hashes)
+    }
+    .map_err(err)?;
     Ok(Json(MissingChunksResp { missing }))
 }
 
@@ -65,7 +95,7 @@ pub async fn put_chunk(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_writer(&auth.0)?;
+    chunk_upload_vault(&state, &auth, q.get("vault_id").map(String::as_str))?;
     if !is_blake3_hex(&hash) {
         return Err((StatusCode::BAD_REQUEST, "invalid chunk hash".into()));
     }
@@ -90,16 +120,38 @@ pub async fn put_chunk(
         .db
         .put_chunk(&hash, raw.len() as i64, body.len() as i64, codec, &hash)
         .map_err(err)?;
+    if !is_admin(&auth.0) {
+        state.db.stage_chunk(&auth.0.id, &hash).map_err(err)?;
+    }
     Ok(StatusCode::CREATED)
 }
 
+#[derive(Deserialize)]
+pub(super) struct ChunkQuery {
+    vault_id: Option<String>,
+}
+
 /// Fetch the stored (still encoded) bytes for a chunk plus its codec header.
-pub async fn get_chunk(
+pub(super) async fn get_chunk(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     AxPath(hash): AxPath<String>,
+    Query(q): Query<ChunkQuery>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     if !is_blake3_hex(&hash) {
+        return Err(not_found("chunk not found"));
+    }
+    let vault = q
+        .vault_id
+        .as_deref()
+        .map(|vault| readable_vault(&state, &auth.0, vault))
+        .transpose()?;
+    if !is_admin(&auth.0)
+        && !state
+            .db
+            .can_read_chunk(&auth.0.id, vault.as_deref(), &hash)
+            .map_err(err)?
+    {
         return Err(not_found("chunk not found"));
     }
     let data = state

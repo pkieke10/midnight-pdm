@@ -57,9 +57,35 @@ version, text preview, history), Locks (incl. admin force-unlock), Users
 (admin create + one-time tokens), Account (password & session tokens).
 Live-updates over SSE.
 
+## Vault permissions
+
+In the self-hosted web UI, an administrator can open **Users → Edit
+permissions** from a non-admin user's action menu. Select a vault and choose
+**No access**, **Viewer**, or **Editor**, then save the grant.
+
+| Vault role | Access |
+|---|---|
+| No access | The vault is hidden from discovery and inaccessible through the file and sync APIs. |
+| Viewer | Browse files and history, download versions, and sync changes down. |
+| Editor | Viewer access plus version commits and file locks. Direct deletion is an additional grant. |
+
+New non-admin accounts and new vaults require explicit assignments. Existing
+server administrators retain access to every vault. On upgrade, existing
+members get Editor access with direct deletion on their existing vaults.
+Existing read-only users get Viewer access. Changing a member's account role
+to Read only converts their Editor grants to Viewer and removes direct deletion.
+
+Scripts can list grants with `GET /api/v1/admin/users/{user_id}/vaults`.
+Use `PUT /api/v1/admin/users/{user_id}/vaults/{vault_id}` with
+`{"role":"editor","can_delete":false}` to set a grant and `DELETE` on the same
+path to revoke it. For non-admin accounts, use
+`PUT /api/v1/admin/users/{user_id}/role` with `{"role":"readonly"}` or
+`{"role":"member"}` to change the account role.
+
 ## Shared file deletion requests
 
-Admins and members can delete shared files directly. To request deletion,
+Admins and Editors with direct deletion permission can delete shared files
+directly. Viewers and other Editors can request deletion. To request deletion,
 open a file's action menu in the web UI or select a synced file in the desktop
 inspector and choose **Request deletion**. Use **Files → Deletion requests**
 in the web UI to track requests. Admins can approve or reject requests there.

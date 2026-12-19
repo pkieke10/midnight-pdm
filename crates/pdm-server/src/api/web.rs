@@ -13,42 +13,34 @@ pub struct ChangesStreamQuery {
 }
 use tokio::sync::broadcast;
 
-use super::{AppState, AuthUser};
+use super::{readable_vault, AppState, AuthUser};
 
 pub async fn changes_stream(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<ChangesStreamQuery>,
-) -> Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>> {
-    // Resolve name->id so events (which carry canonical ids) match.
-    let resolved = state
-        .db
-        .get_vault(&q.vault_id)
-        .ok()
-        .flatten()
-        .map(|v| v.id)
-        .unwrap_or_else(|| q.vault_id.clone());
-    let vault_id = resolved;
+) -> Result<
+    Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>>,
+    (StatusCode, String),
+> {
+    let vault_id = readable_vault(&state, &auth.0, &q.vault_id)?;
     let mut rx = state.events.subscribe();
     let stream = async_stream::stream! {
         yield Ok::<_, std::convert::Infallible>(Event::default().event("ready").data("{}"));
         loop {
             match rx.recv().await {
-                Ok(vault) => {
-                    if vault == vault_id {
-                        yield Ok(Event::default().event("changed").data(vault));
+                Ok(vault) if vault != vault_id => continue,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if readable_vault(&state, &auth.0, &vault_id).is_err() {
+                        break;
                     }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // Emit the subscribed vault id so clients treat it as a
-                    // normal invalidation ("*" never matched any vault id).
                     yield Ok(Event::default().event("changed").data(vault_id.clone()));
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     };
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 // ---------- embedded web UI (Vite + React SPA built into webui/dist) ----------

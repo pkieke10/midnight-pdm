@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
         other => anyhow::bail!("unsupported blob backend '{other}' (only 'local' implemented)"),
     };
     let manifests = Arc::new(blobs::ManifestStore::new(cfg.manifests_dir()));
+    db.migrate_vault_chunks(&manifests)?;
     let (events, _) = tokio::sync::broadcast::channel::<String>(1024);
 
     let state = api::AppState {

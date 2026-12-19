@@ -6,7 +6,7 @@ use axum::Json;
 use std::collections::HashSet;
 
 use super::dto::{ForceUnlockReq, LockBatchResp, LockInfoDto, LockReq, LockResultDto, LocksQuery};
-use super::{err, is_admin, notify, require_writer, resolve_vault, AppState, AuthUser};
+use super::{err, is_admin, notify, readable_vault, writable_vault, AppState, AuthUser};
 use crate::db;
 
 /// Upper bound for a client-requested lease TTL (7 days).
@@ -25,8 +25,7 @@ pub async fn acquire_locks(
     auth: AuthUser,
     Json(req): Json<LockReq>,
 ) -> Result<Json<LockBatchResp>, (StatusCode, String)> {
-    require_writer(&auth.0)?;
-    let vault_id = resolve_vault(&state, &req.vault_id)?;
+    let vault_id = writable_vault(&state, &auth.0, &req.vault_id)?;
     let ttl = effective_ttl(req.ttl_secs, state.config.default_lease_ttl_secs);
     let device = req.device_id.clone().unwrap_or_default();
     let mut results = Vec::new();
@@ -74,8 +73,7 @@ pub async fn release_locks(
     auth: AuthUser,
     Json(req): Json<LockReq>,
 ) -> Result<Json<LockBatchResp>, (StatusCode, String)> {
-    require_writer(&auth.0)?;
-    let vault_id = resolve_vault(&state, &req.vault_id)?;
+    let vault_id = writable_vault(&state, &auth.0, &req.vault_id)?;
     let released: HashSet<String> = state
         .db
         .release_locks(&vault_id, &req.paths, &auth.0.id)
@@ -107,8 +105,7 @@ pub async fn heartbeat_locks(
     auth: AuthUser,
     Json(req): Json<LockReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    require_writer(&auth.0)?;
-    let vault_id = resolve_vault(&state, &req.vault_id)?;
+    let vault_id = writable_vault(&state, &auth.0, &req.vault_id)?;
     let ttl = effective_ttl(req.ttl_secs, state.config.default_lease_ttl_secs);
     let device = req.device_id.clone().unwrap_or_default();
     let n = state
@@ -120,10 +117,10 @@ pub async fn heartbeat_locks(
 
 pub async fn list_locks(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<LocksQuery>,
 ) -> Result<Json<Vec<LockInfoDto>>, (StatusCode, String)> {
-    let vault_id = resolve_vault(&state, &q.vault_id)?;
+    let vault_id = readable_vault(&state, &auth.0, &q.vault_id)?;
     let paths: Option<Vec<String>> = q.paths.map(|s| {
         s.split(',')
             .map(|p| p.trim().to_string())
@@ -158,7 +155,7 @@ pub async fn force_unlock(
             "admin force-unlock disabled or not permitted".into(),
         ));
     }
-    let vault_id = resolve_vault(&state, &req.vault_id)?;
+    let vault_id = readable_vault(&state, &auth.0, &req.vault_id)?;
     let existed = state.db.force_release(&vault_id, &req.path).map_err(err)?;
     if existed {
         notify(&state, &vault_id);

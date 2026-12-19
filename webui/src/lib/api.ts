@@ -28,6 +28,12 @@ export interface Vault {
   name: string
 }
 
+export interface VaultGrant {
+  vault_id: string
+  role: 'viewer' | 'editor'
+  can_delete: boolean
+}
+
 export interface FileEntry {
   rel_path: string
   latest_version: number
@@ -112,6 +118,22 @@ export const api = {
   createVault: (name: string) =>
     request<Vault>('/vaults', { method: 'POST', body: JSON.stringify({ name }) }),
   listUsers: () => request<User[]>('/admin/users'),
+  listVaultGrants: (userId: string) =>
+    request<VaultGrant[]>(`/admin/users/${encodeURIComponent(userId)}/vaults`),
+  setVaultGrant: (userId: string, vaultId: string, grant: Pick<VaultGrant, 'role' | 'can_delete'>) =>
+    request<void>(`/admin/users/${encodeURIComponent(userId)}/vaults/${encodeURIComponent(vaultId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(grant),
+    }),
+  removeVaultGrant: (userId: string, vaultId: string) =>
+    request<void>(`/admin/users/${encodeURIComponent(userId)}/vaults/${encodeURIComponent(vaultId)}`, {
+      method: 'DELETE',
+    }),
+  setAccountRole: (userId: string, role: 'member' | 'readonly') =>
+    request<void>(`/admin/users/${encodeURIComponent(userId)}/role`, {
+      method: 'PUT',
+      body: JSON.stringify({ role }),
+    }),
   createUser: (body: { username: string; password?: string; role: string }) =>
     request<User & { token: string }>('/admin/users', {
       method: 'POST',

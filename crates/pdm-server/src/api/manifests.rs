@@ -7,7 +7,7 @@ use pdm_core::manifest::Manifest;
 use pdm_core::path::RelPath;
 
 use super::dto::{CommitManifestReq, CommitManifestResp};
-use super::{err, notify, require_writer, resolve_vault, AppState, AuthUser};
+use super::{err, is_admin, notify, writable_vault, AppState, AuthUser};
 
 /// Structural validation of a client-supplied manifest before it is stored.
 /// Keeps malformed hashes out of header values and verifies that chunks
@@ -52,15 +52,21 @@ pub async fn commit_manifest(
     auth: AuthUser,
     Json(req): Json<CommitManifestReq>,
 ) -> Result<Json<CommitManifestResp>, (StatusCode, String)> {
-    require_writer(&auth.0)?;
     let manifest: Manifest = serde_json::from_value(req.manifest)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     validate_manifest(&manifest).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let vault_id = resolve_vault(&state, &manifest.vault_id)?;
+    let vault_id = writable_vault(&state, &auth.0, &manifest.vault_id)?;
 
     // All referenced chunks must exist.
     let hashes: Vec<String> = manifest.chunks.iter().map(|c| c.hash.clone()).collect();
-    let missing = state.db.missing_chunks(&hashes).map_err(err)?;
+    let missing = if is_admin(&auth.0) {
+        state.db.missing_chunks(&hashes)
+    } else {
+        state
+            .db
+            .missing_chunks_for_writer(&auth.0.id, None, &hashes)
+    }
+    .map_err(err)?;
     if !missing.is_empty() {
         return Err((
             StatusCode::CONFLICT,
@@ -85,7 +91,7 @@ pub async fn commit_manifest(
     let comment = manifest.comment.clone();
     let version = state
         .db
-        .commit_version(
+        .commit_version_with_chunks(
             &vault_id,
             &manifest.rel_path,
             &manifest_hash,
@@ -101,6 +107,7 @@ pub async fn commit_manifest(
                 "author": manifest.author,
             })
             .to_string(),
+            &hashes,
         )
         .map_err(err)?;
     notify(&state, &vault_id);

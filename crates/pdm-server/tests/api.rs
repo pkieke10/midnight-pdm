@@ -15,7 +15,10 @@ struct TestApp {
 }
 
 fn test_app() -> TestApp {
-    let tmp = tempfile::tempdir().unwrap();
+    test_app_at(tempfile::tempdir().unwrap())
+}
+
+fn test_app_at(tmp: tempfile::TempDir) -> TestApp {
     let db = Arc::new(Db::open(&tmp.path().join("pdm.db")).unwrap());
     let blobs: Arc<dyn BlobStore> = Arc::new(LocalBlobStore::new(tmp.path().join("blobs")));
     let manifests = Arc::new(ManifestStore::new(tmp.path().join("manifests")));
@@ -552,6 +555,15 @@ async fn lock_conflict_release_and_force() {
     )
     .await;
     let mtok = member["token"].as_str().unwrap();
+    grant(
+        &app,
+        &admin,
+        member["id"].as_str().unwrap(),
+        "main",
+        "editor",
+        false,
+    )
+    .await;
 
     let (s, r) = call(
         &app,
@@ -622,6 +634,15 @@ async fn readonly_cannot_lock_or_delete() {
     )
     .await;
     let rtok = ro["token"].as_str().unwrap();
+    grant(
+        &app,
+        &admin,
+        ro["id"].as_str().unwrap(),
+        "main",
+        "viewer",
+        false,
+    )
+    .await;
     let (s, _) = call(
         &app,
         Method::POST,
@@ -1112,6 +1133,15 @@ async fn lock_heartbeat_list_and_readonly_release() {
     )
     .await;
     let rtok = ro["token"].as_str().unwrap();
+    grant(
+        &app,
+        &admin,
+        ro["id"].as_str().unwrap(),
+        "main",
+        "viewer",
+        false,
+    )
+    .await;
 
     let (s, r) = call(
         &app,
@@ -1477,6 +1507,7 @@ async fn readonly_manifest_commit_is_forbidden_and_creates_no_version() {
     let app = test_app();
     let admin = seed_admin(&app);
     let readonly = seed_readonly(&app);
+    grant(&app, &admin, "readonly-id", "main", "viewer", false).await;
     let content = b"existing chunk";
     let hash = put_chunk_raw(&app, &admin, content).await;
     let manifest = sample_manifest("main", "protected.step", content, &hash);
@@ -1527,6 +1558,7 @@ async fn readonly_deletion_requires_admin_approval_of_current_version() {
     let app = test_app();
     let admin = seed_admin(&app);
     let readonly = seed_readonly(&app);
+    grant(&app, &admin, "readonly-id", "main", "viewer", false).await;
     let path = "protected.step";
     let requests = "/api/v1/files/deletion-requests";
     let direct_delete = "/api/v1/files?vault_id=main&path=protected.step";
@@ -1657,4 +1689,376 @@ async fn readonly_deletion_requires_admin_approval_of_current_version() {
     assert!(listed
         .iter()
         .any(|r| r["id"] == first["id"] && r["status"] == "rejected"));
+}
+
+async fn grant(app: &TestApp, admin: &str, user: &str, vault: &str, role: &str, can_delete: bool) {
+    let (status, _) = call(
+        app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{user}/vaults/{vault}"),
+        Some(admin),
+        Some(serde_json::json!({"role": role, "can_delete": can_delete})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+async fn commit_sample(
+    app: &TestApp,
+    token: &str,
+    vault: &str,
+    path: &str,
+    content: &[u8],
+    hash: &str,
+) -> StatusCode {
+    call(
+        app,
+        Method::POST,
+        "/api/v1/manifests/commit",
+        Some(token),
+        Some(serde_json::json!({"manifest": sample_manifest(vault, path, content, hash)})),
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn unassigned_vault_is_hidden_from_discovery_download_and_sync() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    app.db.create_vault("vault-2", "shared").unwrap();
+    app.db
+        .create_user(
+            "member-id",
+            "worker",
+            &api::token_hash("member-token"),
+            "member",
+            None,
+        )
+        .unwrap();
+    let member = "member-token";
+    grant(&app, &admin, "member-id", "shared", "editor", false).await;
+
+    let contents = b"private drawing";
+    let hash = put_chunk_raw(&app, &admin, contents).await;
+    assert_eq!(
+        commit_sample(&app, &admin, "main", "drawing.step", contents, &hash).await,
+        StatusCode::OK
+    );
+
+    let (status, vaults) = call(&app, Method::GET, "/api/v1/vaults", Some(member), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        vaults,
+        serde_json::json!([{"id":"vault-2","name":"shared"}])
+    );
+
+    for endpoint in [
+        "/api/v1/files?vault_id=main",
+        "/api/v1/files/download?vault_id=vault-1&path=drawing.step",
+        "/api/v1/files/preview?vault_id=main&path=drawing.step",
+        "/api/v1/versions?vault_id=main&path=drawing.step",
+        "/api/v1/manifests?vault_id=main&path=drawing.step&version=1",
+        "/api/v1/changes?vault_id=main&since_seq=0",
+        "/api/v1/changes/stream?vault_id=main",
+        "/api/v1/locks?vault_id=main",
+        "/api/v1/files/deletion-requests?vault_id=main",
+    ] {
+        let (status, _) = call(&app, Method::GET, endpoint, Some(member), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{endpoint}");
+    }
+    for endpoint in [
+        format!("/api/v1/chunks/{hash}"),
+        format!("/api/v1/chunks/{hash}?vault_id=shared"),
+        format!("/api/v1/chunks/{hash}?vault_id=main"),
+    ] {
+        let (status, _) = call_raw(&app, Method::GET, &endpoint, Some(member)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{endpoint}");
+    }
+    let (status, missing) = call(
+        &app,
+        Method::POST,
+        "/api/v1/chunks/missing",
+        Some(member),
+        Some(serde_json::json!({"hashes":[hash]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing["missing"], serde_json::json!([hash]));
+    assert_eq!(
+        commit_sample(&app, member, "main", "drawing.step", contents, &hash).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        commit_sample(&app, member, "shared", "copied.step", contents, &hash).await,
+        StatusCode::CONFLICT
+    );
+
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        "/api/v1/admin/users/member-id/vaults/main",
+        Some(member),
+        Some(serde_json::json!({"role":"editor"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_can_modify_and_revoke_an_existing_users_vault_permissions() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    app.db
+        .create_user(
+            "member-id",
+            "worker",
+            &api::token_hash("member-token"),
+            "member",
+            None,
+        )
+        .unwrap();
+    let member = "member-token";
+    let content = b"test drawing";
+    let hash = put_chunk_raw(&app, &admin, content).await;
+    assert_eq!(
+        commit_sample(&app, &admin, "main", "drawing.step", content, &hash).await,
+        StatusCode::OK
+    );
+
+    grant(&app, &admin, "member-id", "main", "viewer", false).await;
+    let (status, _) = call_raw(
+        &app,
+        Method::GET,
+        "/api/v1/files/download?vault_id=main&path=drawing.step",
+        Some(member),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, chunk) = call_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chunks/{hash}?vault_id=main"),
+        Some(member),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&chunk[..], content);
+    assert_eq!(
+        commit_sample(&app, member, "main", "drawing.step", content, &hash).await,
+        StatusCode::FORBIDDEN
+    );
+
+    grant(&app, &admin, "member-id", "main", "editor", false).await;
+    let new_content = b"new revision";
+    let new_hash = pdm_core::hash::blake3_hex(new_content);
+    assert_eq!(
+        put_chunk_with_codec(&app, member, &new_hash, "none", new_content).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        commit_sample(&app, member, "main", "drawing.step", new_content, &new_hash).await,
+        StatusCode::OK
+    );
+    let delete = "/api/v1/files?vault_id=main&path=drawing.step";
+    let (status, _) = call(&app, Method::DELETE, delete, Some(member), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    grant(&app, &admin, "member-id", "main", "editor", true).await;
+    let (status, _) = call(&app, Method::DELETE, delete, Some(member), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        "/api/v1/admin/users/member-id/role",
+        Some(&admin),
+        Some(serde_json::json!({"role":"readonly"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        commit_sample(&app, member, "main", "drawing.step", content, &hash).await,
+        StatusCode::FORBIDDEN
+    );
+    let (status, grants) = call(
+        &app,
+        Method::GET,
+        "/api/v1/admin/users/member-id/vaults",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        grants,
+        serde_json::json!([{"vault_id":"vault-1","role":"viewer","can_delete":false}])
+    );
+
+    let stream = tower::ServiceExt::oneshot(
+        app.router.clone(),
+        Request::get("/api/v1/changes/stream?vault_id=main")
+            .header(header::AUTHORIZATION, "Bearer member-token")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    let mut stream = stream.into_body().into_data_stream();
+    use futures::StreamExt;
+    assert!(stream
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .starts_with(b"event: ready"));
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        "/api/v1/admin/users/member-id/vaults/main",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (status, vaults) = call(&app, Method::GET, "/api/v1/vaults", Some(member), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(vaults, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn upgrade_preserves_existing_access_and_indexes_historical_chunks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("pdm.db");
+    let store = ManifestStore::new(tmp.path().join("manifests"));
+    let contents = b"legacy drawing";
+    let hash = pdm_core::hash::blake3_hex(contents);
+    let manifest: pdm_core::manifest::Manifest =
+        serde_json::from_value(sample_manifest("main", "drawing.step", contents, &hash)).unwrap();
+    let manifest_hash = manifest.manifest_hash().unwrap();
+    store
+        .put(&manifest_hash, &manifest.canonical_json().unwrap())
+        .unwrap();
+    LocalBlobStore::new(tmp.path().join("blobs"))
+        .put(&hash, contents)
+        .unwrap();
+    {
+        let db = Db::open(&db_path).unwrap();
+        db.create_vault("vault-1", "main").unwrap();
+        db.create_user(
+            "admin-id",
+            "admin",
+            &api::token_hash("admin-token"),
+            "admin",
+            None,
+        )
+        .unwrap();
+        db.create_user(
+            "member-id",
+            "member",
+            &api::token_hash("member-token"),
+            "member",
+            None,
+        )
+        .unwrap();
+        db.create_user(
+            "viewer-id",
+            "viewer",
+            &api::token_hash("viewer-token"),
+            "readonly",
+            None,
+        )
+        .unwrap();
+        db.put_chunk(
+            &hash,
+            contents.len() as i64,
+            contents.len() as i64,
+            "none",
+            &hash,
+        )
+        .unwrap();
+        db.commit_version(
+            "vault-1",
+            "drawing.step",
+            &manifest_hash,
+            contents.len() as i64,
+            &hash,
+            "admin-id",
+            "test",
+            "",
+            "{}",
+        )
+        .unwrap();
+        db.mark_deleted("vault-1", "drawing.step").unwrap();
+    }
+    // Recreate the pre-upgrade schema while keeping the seeded data intact.
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE staged_chunks; DROP TABLE vault_chunks;
+         DROP TABLE vault_memberships; DROP TABLE permission_migrations;",
+        )
+        .unwrap();
+
+    let app = test_app_at(tmp);
+    app.db.migrate_vault_chunks(&store).unwrap();
+    app.db.migrate_vault_chunks(&store).unwrap();
+    let (status, chunk) = call_raw(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chunks/{hash}"),
+        Some("viewer-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&chunk[..], contents);
+    let (status, grants) = call(
+        &app,
+        Method::GET,
+        "/api/v1/admin/users/member-id/vaults",
+        Some("admin-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        grants,
+        serde_json::json!([{"vault_id":"vault-1","role":"editor","can_delete":true}])
+    );
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        "/api/v1/admin/users/member-id/vaults/main",
+        Some("admin-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    app.db.create_vault("vault-2", "new").unwrap();
+    let reopened = Db::open(&db_path).unwrap();
+    assert_eq!(reopened.list_vaults().unwrap().len(), 2);
+    let (_, vaults) = call(
+        &app,
+        Method::GET,
+        "/api/v1/vaults",
+        Some("member-token"),
+        None,
+    )
+    .await;
+    assert_eq!(vaults, serde_json::json!([]));
+    let (_, vaults) = call(
+        &app,
+        Method::GET,
+        "/api/v1/vaults",
+        Some("viewer-token"),
+        None,
+    )
+    .await;
+    assert_eq!(vaults, serde_json::json!([{"id":"vault-1","name":"main"}]));
 }

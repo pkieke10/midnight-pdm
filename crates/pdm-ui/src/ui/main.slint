@@ -268,7 +268,8 @@ export component MainWindow inherits Window {
                 }
             }
         }
-        Hairline { width: 1px; height: 100%; }
+        // Vertical dividers stretch with the panes. Hairline fixes its height.
+        Rectangle { width: 1px; background: Theme.hairline; }
 
         // Center workspace
         VerticalLayout {
@@ -457,7 +458,7 @@ export component MainWindow inherits Window {
             }
         }
 
-        if root.inspector-open : Hairline { width: 1px; height: 100%; }
+        if root.inspector-open : Rectangle { width: 1px; background: Theme.hairline; }
         if root.inspector-open : Rectangle {
             width: 334px; background: Theme.chrome;
             VerticalLayout {

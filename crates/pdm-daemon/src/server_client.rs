@@ -111,7 +111,7 @@ impl ServerClient {
                     self.http
                         .post(format!("{}/api/v1/chunks/missing", self.base)),
                 )
-                .json(&serde_json::json!({ "hashes": hashes }))
+                .json(&serde_json::json!({ "vault_id": self.vault, "hashes": hashes }))
                 .send()
                 .await?,
             )
@@ -125,7 +125,7 @@ impl ServerClient {
             .auth(
                 self.http
                     .put(format!("{}/api/v1/chunks/{hash}", self.base))
-                    .query(&[("codec", codec)]),
+                    .query(&[("codec", codec), ("vault_id", self.vault.as_str())]),
             )
             .body(data.to_vec())
             .send()
@@ -144,7 +144,11 @@ impl ServerClient {
     /// Download stored (possibly compressed) chunk bytes.
     pub async fn download_chunk(&self, hash: &str) -> Result<Vec<u8>, ApiError> {
         let resp = self
-            .auth(self.http.get(format!("{}/api/v1/chunks/{hash}", self.base)))
+            .auth(
+                self.http
+                    .get(format!("{}/api/v1/chunks/{hash}", self.base))
+                    .query(&[("vault_id", self.vault.as_str())]),
+            )
             .send()
             .await?;
         let status = resp.status();

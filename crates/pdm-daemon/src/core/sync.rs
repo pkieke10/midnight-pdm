@@ -428,6 +428,10 @@ impl Daemon {
     /// Wipe every local vault file and tracking row, then replay the server
     /// change log so the vault mirrors the server exactly.
     pub async fn reset_vault(&self) -> Result<SyncSummaryDto> {
+        self.client
+            .changes(0)
+            .await
+            .context("checking vault access before resetting local files")?;
         let root = self.vault_path().to_path_buf();
         let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
@@ -582,6 +586,18 @@ mod tests {
             timestamp_unix: 0,
             comment: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn reset_keeps_local_files_when_vault_access_cannot_be_verified() {
+        let temp = tempfile::tempdir().unwrap();
+        let daemon = test_daemon(temp.path());
+        let rel = RelPath::new("model.step").unwrap();
+        let path = daemon.fs_path(&rel);
+        std::fs::write(&path, b"local file").unwrap();
+
+        assert!(daemon.reset_vault().await.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"local file");
     }
 
     #[tokio::test]

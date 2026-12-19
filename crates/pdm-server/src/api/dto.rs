@@ -45,6 +45,7 @@ pub struct CreatedUserDto {
 
 #[derive(Deserialize)]
 pub struct MissingChunksReq {
+    pub vault_id: Option<String>,
     pub hashes: Vec<String>,
 }
 

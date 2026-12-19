@@ -9,9 +9,9 @@ use super::{err, is_admin, AppState, AuthUser};
 
 pub async fn list_vaults(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> Result<Json<Vec<VaultDto>>, (StatusCode, String)> {
-    let vaults = state.db.list_vaults().map_err(err)?;
+    let vaults = state.db.vaults_for_user(&auth.0.id).map_err(err)?;
     Ok(Json(
         vaults
             .into_iter()

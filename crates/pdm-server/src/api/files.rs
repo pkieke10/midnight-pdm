@@ -8,21 +8,22 @@ use pdm_core::manifest::Manifest;
 use serde::Deserialize;
 
 use super::dto::{ChangeDto, ChangesQuery, FileDto, ListFilesQuery, PathQuery, VersionDto};
-use super::{can_delete_file, err, not_found, notify, resolve_vault, AppState, AuthUser};
+use super::{err, not_found, notify, readable_vault, vault_access, AppState, AuthUser};
 
 pub async fn delete_file(
     State(state): State<AppState>,
     auth: AuthUser,
     Query(q): Query<PathQuery>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if !can_delete_file(&auth.0) {
+    let access = vault_access(&state, &auth.0, &q.vault_id)?;
+    if !access.delete {
         return Err((
             StatusCode::FORBIDDEN,
             "deletion permission required; submit a request at POST /api/v1/files/deletion-requests"
                 .into(),
         ));
     }
-    let vault_id = resolve_vault(&state, &q.vault_id)?;
+    let vault_id = access.vault_id;
     state.db.mark_deleted(&vault_id, &q.path).map_err(err)?;
     notify(&state, &vault_id);
     Ok(StatusCode::NO_CONTENT)
@@ -30,10 +31,10 @@ pub async fn delete_file(
 
 pub async fn list_files(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<ListFilesQuery>,
 ) -> Result<Json<Vec<FileDto>>, (StatusCode, String)> {
-    let vault_id = resolve_vault(&state, &q.vault_id)?;
+    let vault_id = readable_vault(&state, &auth.0, &q.vault_id)?;
     let files = state
         .db
         .list_files(&vault_id, q.include_deleted)
@@ -54,10 +55,10 @@ pub async fn list_files(
 
 pub async fn file_versions(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Vec<VersionDto>>, (StatusCode, String)> {
-    let vault_id = resolve_vault(&state, &q.vault_id)?;
+    let vault_id = readable_vault(&state, &auth.0, &q.vault_id)?;
     let versions = state.db.file_versions(&vault_id, &q.path).map_err(err)?;
     Ok(Json(
         versions
@@ -78,10 +79,10 @@ pub async fn file_versions(
 
 pub async fn get_manifest(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<PathQueryVersion>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
-    let vault_id = resolve_vault(&state, &q.vault_id)?;
+    let vault_id = readable_vault(&state, &auth.0, &q.vault_id)?;
     let v = state
         .db
         .get_version(&vault_id, &q.path, q.version)
@@ -103,10 +104,10 @@ pub struct PathQueryVersion {
 
 pub async fn changes(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<ChangesQuery>,
 ) -> Result<Json<Vec<ChangeDto>>, (StatusCode, String)> {
-    let vault_id = resolve_vault(&state, &q.vault_id)?;
+    let vault_id = readable_vault(&state, &auth.0, &q.vault_id)?;
     let rows = state
         .db
         .changes_since(&vault_id, q.since_seq, q.limit)
@@ -137,23 +138,22 @@ pub struct FileDataQuery {
 /// Resolve (vault, path, version) -> (VersionRow, Manifest).
 async fn resolve_file_manifest(
     state: &AppState,
-    vault_id_or_name: &str,
+    vault_id: &str,
     path: &str,
     version: Option<i64>,
 ) -> Result<(crate::db::VersionRow, Manifest), (StatusCode, String)> {
-    let vault_id = resolve_vault(state, vault_id_or_name)?;
     let version = match version {
         Some(v) => v,
         None => state
             .db
-            .get_file(&vault_id, path)
+            .get_file(vault_id, path)
             .map_err(err)?
             .map(|f| f.latest_version)
             .ok_or_else(|| not_found("file not found"))?,
     };
     let v = state
         .db
-        .get_version(&vault_id, path, version)
+        .get_version(vault_id, path, version)
         .map_err(err)?
         .ok_or_else(|| not_found("version not found"))?;
     let bytes = state
@@ -238,10 +238,11 @@ fn sanitize_filename(name: &str) -> String {
 /// `GET /api/v1/files/download?vault_id=&path=&version=`
 pub async fn download_file(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<FileDataQuery>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
-    let (v, manifest) = resolve_file_manifest(&state, &q.vault_id, &q.path, q.version).await?;
+    let vault_id = readable_vault(&state, &auth.0, &q.vault_id)?;
+    let (v, manifest) = resolve_file_manifest(&state, &vault_id, &q.path, q.version).await?;
     let items = load_chunk_items(&state, &manifest)?;
     let file_hash = manifest.file_hash.clone();
     let name = sanitize_filename(basename(&q.path));
@@ -279,11 +280,12 @@ pub async fn download_file(
 /// `GET /api/v1/files/preview?vault_id=&path=&version=`
 pub async fn preview_file(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(q): Query<FileDataQuery>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     const MAX_PREVIEW: u64 = 1024 * 1024;
-    let (_, manifest) = resolve_file_manifest(&state, &q.vault_id, &q.path, q.version).await?;
+    let vault_id = readable_vault(&state, &auth.0, &q.vault_id)?;
+    let (_, manifest) = resolve_file_manifest(&state, &vault_id, &q.path, q.version).await?;
     if manifest.file_size > MAX_PREVIEW {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,

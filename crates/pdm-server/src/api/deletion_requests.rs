@@ -5,7 +5,7 @@ use pdm_core::path::RelPath;
 use serde::Deserialize;
 
 use super::dto::PathQuery;
-use super::{err, is_admin, not_found, notify, resolve_vault, AppState, AuthUser};
+use super::{err, is_admin, not_found, notify, readable_vault, AppState, AuthUser};
 use crate::db::deletion_requests::{DeletionDecision, DeletionRequest};
 
 pub(super) async fn submit(
@@ -13,7 +13,7 @@ pub(super) async fn submit(
     auth: AuthUser,
     Json(req): Json<PathQuery>,
 ) -> Result<(StatusCode, Json<DeletionRequest>), (StatusCode, String)> {
-    let vault_id = resolve_vault(&state, &req.vault_id)?;
+    let vault_id = readable_vault(&state, &auth.0, &req.vault_id)?;
     let path = RelPath::new(&req.path).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let request = state
         .db
@@ -33,7 +33,7 @@ pub(super) async fn list(
     auth: AuthUser,
     Query(req): Query<VaultQuery>,
 ) -> Result<Json<Vec<DeletionRequest>>, (StatusCode, String)> {
-    let vault_id = resolve_vault(&state, &req.vault_id)?;
+    let vault_id = readable_vault(&state, &auth.0, &req.vault_id)?;
     let requester = (!is_admin(&auth.0)).then_some(auth.0.id.as_str());
     let requests = state
         .db

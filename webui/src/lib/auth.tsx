@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { api, getToken, setToken, type User } from './api'
 
 interface AuthState {
@@ -11,6 +12,7 @@ interface AuthState {
 const AuthContext = createContext<AuthState | null>(null)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient()
   const [user, setUser] = useState<User | null>(null)
   const [loading, setLoading] = useState(true)
 
@@ -48,6 +50,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const res = await api.login(body)
     const token = res.token ?? (mode === 'token' ? secret : null)
     if (!token) throw new Error('Login succeeded but no token was returned')
+    queryClient.clear()
     setToken(token)
     const u: User = { id: res.user_id, username: res.username, role: res.role }
     localStorage.setItem('pdm_user', JSON.stringify(u))
@@ -55,6 +58,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   const logout = () => {
+    queryClient.clear()
     setToken(null)
     localStorage.removeItem('pdm_user')
     setUser(null)

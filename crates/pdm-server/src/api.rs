@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 
 use crate::blobs::{BlobStore, ManifestStore};
 use crate::config::ServerConfig;
+use crate::db::permissions::VaultAccess;
 use crate::db::{Db, User};
 
 #[derive(Clone)]
@@ -105,10 +106,6 @@ fn require_writer(user: &User) -> Result<(), (StatusCode, String)> {
     }
 }
 
-fn can_delete_file(user: &User) -> bool {
-    matches!(user.role.as_str(), "admin" | "member")
-}
-
 fn err(e: anyhow::Error) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
@@ -125,6 +122,41 @@ fn resolve_vault(state: &AppState, id_or_name: &str) -> Result<String, (StatusCo
         .map_err(err)?
         .map(|v| v.id)
         .ok_or_else(|| not_found("vault not found"))
+}
+
+fn vault_access(
+    state: &AppState,
+    user: &User,
+    vault: &str,
+) -> Result<VaultAccess, (StatusCode, String)> {
+    state
+        .db
+        .vault_access(&user.id, vault)
+        .map_err(err)?
+        .ok_or_else(|| not_found("vault not found"))
+}
+
+fn readable_vault(
+    state: &AppState,
+    user: &User,
+    vault: &str,
+) -> Result<String, (StatusCode, String)> {
+    Ok(vault_access(state, user, vault)?.vault_id)
+}
+
+fn writable_vault(
+    state: &AppState,
+    user: &User,
+    vault: &str,
+) -> Result<String, (StatusCode, String)> {
+    let access = vault_access(state, user, vault)?;
+    if !access.write {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "vault editor permission required".into(),
+        ));
+    }
+    Ok(access.vault_id)
 }
 
 fn notify(state: &AppState, vault_id: &str) {
@@ -202,6 +234,7 @@ pub(crate) mod dto;
 pub(crate) mod files;
 pub(crate) mod locks;
 pub(crate) mod manifests;
+mod permissions;
 pub(crate) mod users;
 pub(crate) mod vaults;
 pub(crate) mod web;
@@ -231,6 +264,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/users/password",
             post(users::reset_user_password),
+        )
+        .route(
+            "/api/v1/admin/users/{user_id}/role",
+            put(permissions::update_account_role),
+        )
+        .route(
+            "/api/v1/admin/users/{user_id}/vaults",
+            get(permissions::list_grants),
+        )
+        .route(
+            "/api/v1/admin/users/{user_id}/vaults/{vault_id}",
+            put(permissions::set_grant).delete(permissions::remove_grant),
         )
         .route("/api/v1/chunks/missing", post(chunks::missing_chunks))
         .route(

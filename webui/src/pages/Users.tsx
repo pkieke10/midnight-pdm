@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api, type User } from '../lib/api'
 import { useAuth } from '../lib/auth'
+import { UserPermissions } from './UserPermissions'
 import { shortId } from '../lib/format'
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
@@ -38,9 +39,9 @@ import {
 } from '../components/ui/dropdown-menu'
 
 const ROLES = [
-  { value: 'member', label: 'Member', detail: 'Can read, commit files, and hold locks.' },
+  { value: 'member', label: 'Member', detail: 'Access and file operations depend on vault grants.' },
   { value: 'admin', label: 'Admin', detail: 'Full access, including users, vaults, and force unlock.' },
-  { value: 'readonly', label: 'Read only', detail: 'Can browse and download files, but cannot lock or commit.' },
+  { value: 'readonly', label: 'Read only', detail: 'Can browse and download in assigned vaults.' },
 ] as const
 
 function roleDetail(role: string) {
@@ -80,6 +81,8 @@ export default function UsersPage() {
   const [resetPw, setResetPw] = useState('')
   const [resetPw2, setResetPw2] = useState('')
   const [showResetPw, setShowResetPw] = useState(false)
+  const [permissionsUserId, setPermissionsUserId] = useState<string | null>(null)
+  const permissionsUser = users?.find((user) => user.id === permissionsUserId)
 
   const createMut = useMutation({
     mutationFn: () =>
@@ -255,11 +258,17 @@ export default function UsersPage() {
                   <TableCell>
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="icon-sm" className="h-8 w-8">
+                        <Button variant="ghost" size="icon-sm" aria-label={`Actions for ${u.username}`}>
                           <Icon name="more" className="h-4 w-4" />
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent className="w-48">
+                        {u.role !== 'admin' && (
+                          <DropdownMenuItem onClick={() => setPermissionsUserId(u.id)}>
+                            <Icon name="locks" className="h-4 w-4" />
+                            Edit permissions
+                          </DropdownMenuItem>
+                        )}
                         <DropdownMenuItem
                           onClick={() => openReset(u.id, u.username)}
                           disabled={currentUser?.id === u.id}
@@ -485,6 +494,9 @@ export default function UsersPage() {
           </form>
         </DialogContent>
       </Dialog>
+      {permissionsUser && (
+        <UserPermissions key={permissionsUser.id} user={permissionsUser} onClose={() => setPermissionsUserId(null)} />
+      )}
     </div>
   )
 }

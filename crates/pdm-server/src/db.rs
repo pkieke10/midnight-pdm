@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::Mutex;
 
 pub(crate) mod deletion_requests;
+pub(crate) mod permissions;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -74,6 +75,32 @@ CREATE TABLE IF NOT EXISTS chunks (
     codec               TEXT NOT NULL,
     storage_key         TEXT NOT NULL,
     created_at          BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS permission_migrations (
+    name TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS vault_memberships (
+    vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('viewer', 'editor')),
+    can_delete INTEGER NOT NULL DEFAULT 0 CHECK (can_delete IN (0, 1)),
+    PRIMARY KEY (vault_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_vault_memberships_user ON vault_memberships(user_id);
+
+CREATE TABLE IF NOT EXISTS vault_chunks (
+    vault_id TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+    chunk_hash TEXT NOT NULL REFERENCES chunks(chunk_hash) ON DELETE CASCADE,
+    PRIMARY KEY (vault_id, chunk_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_vault_chunks_hash ON vault_chunks(chunk_hash);
+
+CREATE TABLE IF NOT EXISTS staged_chunks (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    chunk_hash TEXT NOT NULL REFERENCES chunks(chunk_hash) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, chunk_hash)
 );
 
 CREATE TABLE IF NOT EXISTS change_log (
@@ -219,6 +246,7 @@ impl Db {
         if !has_pw {
             conn.execute_batch("ALTER TABLE users ADD COLUMN password_hash TEXT;")?;
         }
+        permissions::migrate_memberships(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -376,7 +404,7 @@ impl Db {
     pub fn get_vault(&self, id: &str) -> Result<Option<Vault>> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT id, name FROM vaults WHERE id = ?1 OR name = ?1",
+            "SELECT id, name FROM vaults WHERE id = ?1 OR name = ?1 ORDER BY id=?1 DESC LIMIT 1",
             params![id],
             |r| {
                 Ok(Vault {
@@ -458,8 +486,37 @@ impl Db {
         comment: &str,
         event_payload: &str,
     ) -> Result<i64> {
+        self.commit_version_with_chunks(
+            vault_id,
+            rel_path,
+            manifest_hash,
+            file_size,
+            file_hash,
+            author_user_id,
+            device_id,
+            comment,
+            event_payload,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_version_with_chunks(
+        &self,
+        vault_id: &str,
+        rel_path: &str,
+        manifest_hash: &str,
+        file_size: i64,
+        file_hash: &str,
+        author_user_id: &str,
+        device_id: &str,
+        comment: &str,
+        event_payload: &str,
+        chunks: &[String],
+    ) -> Result<i64> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
+        Self::link_vault_chunks(&tx, vault_id, chunks)?;
 
         let (version, parent_manifest): (i64, Option<String>) = tx
             .query_row(
