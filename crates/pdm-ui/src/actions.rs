@@ -341,19 +341,27 @@ impl PdmApp {
             .join(format!("pdm-{}", std::process::id()))
             .join("apply");
         let pid = std::process::id();
-        match update::write_apply_script(pkg, &work, &exe_dir, pid)
-            .and_then(|s| update::spawn_apply(&s).map(|_| s))
-        {
-            Ok(_) => {
-                self.update_msg = format!("installing {tag} — restarting…");
-                self.update_dl = None;
-                self.dirty = true;
-                // give the UI a moment to paint, then exit for the swap
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(800));
-                    std::process::exit(0);
-                });
-            }
+        match update::write_apply_script(pkg, &work, &exe_dir, pid) {
+            Ok(script) => match update::spawn_apply(&script) {
+                Ok(()) => {
+                    // Windows keeps running executables locked. Ask the daemon
+                    // to exit after the helper is ready to replace its files.
+                    let _ = pdm_ipc::request(&pdm_ipc::proto::Request::Shutdown);
+                    self.update_msg = format!("installing {tag} — restarting…");
+                    self.update_dl = None;
+                    self.dirty = true;
+                    // give the UI a moment to paint, then exit for the swap
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        std::process::exit(0);
+                    });
+                }
+                Err(e) => {
+                    self.update_msg = format!("update failed: {e}");
+                    self.update_dl = None;
+                    self.dirty = true;
+                }
+            },
             Err(e) => {
                 self.update_msg = format!("update failed: {e}");
                 self.update_dl = None;

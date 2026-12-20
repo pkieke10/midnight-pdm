@@ -154,21 +154,7 @@ pub fn write_apply_script(
     };
     let extract = work_dir.join("extracted");
     let body = if cfg!(windows) {
-        let pkg = ps_quote(&pkg.display().to_string());
-        let work = ps_quote(&extract.display().to_string());
-        let dir = ps_quote(&exe_dir.display().to_string());
-        let daemon = ps_quote(&exe_dir.join("pdm-daemon.exe").display().to_string());
-        let ui = ps_quote(&exe_dir.join("pdm-ui.exe").display().to_string());
-        format!(
-            r#"$ErrorActionPreference = 'SilentlyContinue'
-$targetPid = {ui_pid}
-while (Get-Process -Id $targetPid) {{ Start-Sleep -Milliseconds 300 }}
-Expand-Archive -LiteralPath {pkg} -DestinationPath {work} -Force
-Get-ChildItem {work} -Filter *.exe | Copy-Item -Destination {dir} -Force
-Start-Process -FilePath {daemon} -WindowStyle Hidden
-Start-Process -FilePath {ui}
-"#
-        )
+        windows_apply_script(pkg, &extract, exe_dir, ui_pid)
     } else {
         let pkg = sh_quote(&pkg.display().to_string());
         let work = sh_quote(&extract.display().to_string());
@@ -177,12 +163,17 @@ Start-Process -FilePath {ui}
         let ui = sh_quote(&exe_dir.join("pdm-ui").display().to_string());
         format!(
             r#"#!/bin/sh
-# wait for pdm-ui to exit, then swap binaries and relaunch
+set -eu
+# wait for pdm-ui to exit, then stop the daemon before replacing binaries
 while kill -0 {ui_pid} 2>/dev/null; do sleep 0.3; done
+pkill -x pdm-daemon 2>/dev/null || true
+while pgrep -x pdm-daemon >/dev/null 2>&1; do sleep 0.3; done
 mkdir -p {work}
 tar xzf {pkg} -C {work}
-cp {work}/pdm-* {dir}/ 2>/dev/null
-pkill -f 'pdm-daemon' 2>/dev/null
+for name in pdm-ui pdm-daemon pdm-cli pdm-server; do
+    test -f {work}/$name
+done
+cp {work}/pdm-* {dir}/
 nohup {daemon} >/dev/null 2>&1 &
 nohup {ui} >/dev/null 2>&1 &
 "#
@@ -190,6 +181,49 @@ nohup {ui} >/dev/null 2>&1 &
     };
     std::fs::write(&script, body)?;
     Ok(script)
+}
+
+/*
+ * Windows updater is kept as an explicit helper so it can be checked on
+ * non-Windows development hosts too.
+ */
+#[allow(dead_code)]
+fn windows_apply_script(pkg: &Path, work: &Path, dir: &Path, ui_pid: u32) -> String {
+    let daemon = ps_quote(&dir.join("pdm-daemon.exe").display().to_string());
+    let ui = ps_quote(&dir.join("pdm-ui.exe").display().to_string());
+    let log = ps_quote(
+        &work
+            .parent()
+            .unwrap_or(work)
+            .join("update.log")
+            .display()
+            .to_string(),
+    );
+    let pkg = ps_quote(&pkg.display().to_string());
+    let work = ps_quote(&work.display().to_string());
+    let dir = ps_quote(&dir.display().to_string());
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$targetPid = {ui_pid}
+try {{
+    while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 300 }}
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Process -Name 'pdm-daemon' -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 300 }}
+    if (Get-Process -Name 'pdm-daemon' -ErrorAction SilentlyContinue) {{ throw 'pdm-daemon did not stop; binaries were not replaced' }}
+    Expand-Archive -LiteralPath {pkg} -DestinationPath {work} -Force
+    foreach ($name in @('pdm-ui.exe', 'pdm-daemon.exe', 'pdm-cli.exe', 'pdm-server.exe')) {{
+        $source = Join-Path {work} $name
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {{ throw "update package is missing $name" }}
+    }}
+    Get-ChildItem -LiteralPath {work} -Filter *.exe -File | Copy-Item -Destination {dir} -Force -ErrorAction Stop
+    Start-Process -FilePath {daemon} -WindowStyle Hidden
+    Start-Process -FilePath {ui}
+}} catch {{
+    $_ | Out-String | Set-Content -LiteralPath {log} -Encoding UTF8
+    if (Test-Path -LiteralPath {ui}) {{ Start-Process -FilePath {ui} }}
+}}
+"#
+    )
 }
 
 /// Spawn the apply script detached (no console window on Windows).
@@ -332,6 +366,23 @@ mod tests {
             assert!(body.contains("pkg'\\''s.zip"));
             assert!(body.contains("pdm-daemon'"));
         }
+    }
+
+    #[test]
+    fn windows_apply_script_stops_daemon_and_checks_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let body = windows_apply_script(
+            &tmp.path().join("update.zip"),
+            &tmp.path().join("extracted"),
+            &tmp.path().join("bin"),
+            4321,
+        );
+        assert!(body.contains("Get-Process -Name 'pdm-daemon'"));
+        assert!(body.contains("Copy-Item -Destination"));
+        assert!(body.contains("-ErrorAction Stop"));
+        assert!(body.contains("pdm-daemon did not stop"));
+        assert!(body.contains("update.log"));
+        assert!(!body.contains("SilentlyContinue'\nExpand-Archive"));
     }
 
     #[test]
