@@ -125,6 +125,20 @@ CREATE TABLE IF NOT EXISTS deletion_requests (
     reason              TEXT
 );
 
+CREATE TABLE IF NOT EXISTS checkpoints (
+    id                  TEXT PRIMARY KEY,
+    vault_id            TEXT NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+    rel_path            TEXT NOT NULL,
+    version             BIGINT NOT NULL,
+    name                TEXT NOT NULL,
+    note                TEXT NOT NULL DEFAULT '',
+    created_by          TEXT NOT NULL REFERENCES users(id),
+    created_at          BIGINT NOT NULL,
+    is_pinned           INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
+    FOREIGN KEY (vault_id, rel_path, version) REFERENCES file_versions(vault_id, rel_path, version)
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_vault_path ON checkpoints(vault_id, rel_path, created_at DESC);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_deletion_request
     ON deletion_requests(vault_id, rel_path, version, requested_by) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS idx_change_log_vault_seq ON change_log(vault_id, seq);
@@ -163,6 +177,19 @@ pub struct VersionRow {
     pub device_id: String,
     pub comment: String,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckpointRow {
+    pub id: String,
+    pub vault_id: String,
+    pub rel_path: String,
+    pub version: i64,
+    pub name: String,
+    pub note: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub is_pinned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -643,7 +670,97 @@ impl Db {
         .map_err(Into::into)
     }
 
+    pub fn create_checkpoint(
+        &self,
+        id: &str,
+        vault_id: &str,
+        rel_path: &str,
+        version: i64,
+        name: &str,
+        note: &str,
+        created_by: &str,
+    ) -> Result<CheckpointRow> {
+        let conn = self.conn();
+        let created_at = now();
+        conn.execute(
+            "INSERT INTO checkpoints (id, vault_id, rel_path, version, name, note, created_by, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, vault_id, rel_path, version, name, note, created_by, created_at],
+        )?;
+        Ok(CheckpointRow {
+            id: id.to_string(),
+            vault_id: vault_id.to_string(),
+            rel_path: rel_path.to_string(),
+            version,
+            name: name.to_string(),
+            note: note.to_string(),
+            created_by: created_by.to_string(),
+            created_at,
+            is_pinned: false,
+        })
+    }
+
+    pub fn list_checkpoints(&self, vault_id: &str, rel_path: &str) -> Result<Vec<CheckpointRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, vault_id, rel_path, version, name, note, created_by, created_at, is_pinned
+             FROM checkpoints WHERE vault_id=?1 AND rel_path=?2 ORDER BY created_at DESC, id",
+        )?;
+        let rows = stmt
+            .query_map(params![vault_id, rel_path], checkpoint_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Update pin state, constrained to the checkpoint's vault. Returns false
+    /// when the checkpoint does not exist in that vault.
+    pub fn set_checkpoint_pinned(&self, id: &str, vault_id: &str, pinned: bool) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE checkpoints SET is_pinned=?3 WHERE id=?1 AND vault_id=?2",
+            params![id, vault_id, pinned],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Pinned checkpoints must be explicitly unpinned before removal.
+    pub fn delete_checkpoint(&self, id: &str, vault_id: &str) -> Result<Option<bool>> {
+        let conn = self.conn();
+        let pinned = conn
+            .query_row(
+                "SELECT is_pinned FROM checkpoints WHERE id=?1 AND vault_id=?2",
+                params![id, vault_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?;
+        if pinned == Some(false) {
+            conn.execute(
+                "DELETE FROM checkpoints WHERE id=?1 AND vault_id=?2",
+                params![id, vault_id],
+            )?;
+        }
+        Ok(pinned)
+    }
+
     // ---- locks ----
+
+    /// Check that the caller still holds an unexpired lock for this exact
+    /// vault, path, account, and device. Manifest commits use this as the
+    /// server-side check-in gate.
+    pub fn owns_active_lock(
+        &self,
+        vault_id: &str,
+        rel_path: &str,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<bool> {
+        let conn = self.conn();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM locks WHERE vault_id=?1 AND rel_path=?2
+                AND owner_user_id=?3 AND owner_device_id=?4 AND expires_at>?5)",
+            params![vault_id, rel_path, user_id, device_id, now()],
+            |row| row.get(0),
+        )?)
+    }
 
     /// Try to acquire a lock. `now`-expired locks are treated as free.
     /// Same owner re-acquiring refreshes the lease.
@@ -681,7 +798,7 @@ impl Db {
 
         if let Some(lock) = existing {
             if !lock.is_expired(now) {
-                if lock.owner_user_id == user_id {
+                if lock.owner_user_id == user_id && lock.owner_device_id == device_id {
                     // refresh lease
                     let new_exp = now + ttl_secs;
                     tx.execute(
@@ -743,14 +860,15 @@ impl Db {
         vault_id: &str,
         paths: &[String],
         user_id: &str,
+        device_id: &str,
     ) -> Result<Vec<String>> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         let mut released = Vec::new();
         for p in paths {
             let n = tx.execute(
-                "DELETE FROM locks WHERE vault_id=?1 AND rel_path=?2 AND owner_user_id=?3",
-                params![vault_id, p, user_id],
+                "DELETE FROM locks WHERE vault_id=?1 AND rel_path=?2 AND owner_user_id=?3 AND owner_device_id=?4",
+                params![vault_id, p, user_id, device_id],
             )?;
             if n > 0 {
                 released.push(p.clone());
@@ -964,5 +1082,19 @@ fn lock_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LockRow> {
         acquired_at: r.get(4)?,
         heartbeat_at: r.get(5)?,
         expires_at: r.get(6)?,
+    })
+}
+
+fn checkpoint_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CheckpointRow> {
+    Ok(CheckpointRow {
+        id: r.get(0)?,
+        vault_id: r.get(1)?,
+        rel_path: r.get(2)?,
+        version: r.get(3)?,
+        name: r.get(4)?,
+        note: r.get(5)?,
+        created_by: r.get(6)?,
+        created_at: r.get(7)?,
+        is_pinned: r.get(8)?,
     })
 }

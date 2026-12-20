@@ -64,7 +64,7 @@ enum Cmd {
         #[arg(long, default_value = "cli force unlock")]
         reason: String,
     },
-    /// Trigger sync now for paths (or all dirty files)
+    /// Reconcile local files and pull server changes; use unlock to check in edits
     Sync { paths: Vec<String> },
     /// Show version history for a file
     History { path: String },

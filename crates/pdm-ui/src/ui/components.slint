@@ -88,11 +88,11 @@ export component WorkbenchButton inherits Rectangle {
     horizontal-stretch: 0;
     background: !root.enabled ? Theme.chrome
         : root.tone == ButtonTone.primary ? (hit.has-hover ? Theme.accent-hover : Theme.accent)
-        : root.tone == ButtonTone.danger ? (hit.has-hover ? #35202b : #211923)
+        : root.tone == ButtonTone.danger ? (hit.has-hover ? Theme.danger-hover : Theme.danger)
         : (hit.has-hover ? Theme.row-hover : Theme.chrome);
     border-width: 1px;
     border-color: root.tone == ButtonTone.primary ? Theme.accent
-        : root.tone == ButtonTone.danger ? #4a2938
+        : root.tone == ButtonTone.danger ? Theme.danger-border
         : Theme.border;
     border-radius: 5px;
 

@@ -62,6 +62,9 @@ export function UserPermissions({ user, onClose }: { user: User; onClose: () => 
           <DialogDescription>Choose what this user can do in each vault.</DialogDescription>
         </DialogHeader>
         <div className="space-y-5 px-6">
+          <p className="rounded-md border border-amber-400/20 bg-amber-400/5 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+            Revoking access blocks future server access and sync. It cannot remove files or copies already downloaded to this user's devices.
+          </p>
           <form className="space-y-2 border-b border-border pb-5" onSubmit={(event) => { event.preventDefault(); saveAccount.mutate() }}>
             <Label htmlFor={`${id}-account`}>Account role</Label>
             <Select id={`${id}-account`} value={accountRole} disabled={busy} onValueChange={(value) => setAccountDraft(value as AccountRole)}>

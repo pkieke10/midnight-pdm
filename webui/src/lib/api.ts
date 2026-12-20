@@ -55,6 +55,18 @@ export interface VersionEntry {
   created_at: number
 }
 
+export interface CheckpointEntry {
+  id: string
+  vault_id: string
+  rel_path: string
+  version: number
+  name: string
+  note: string
+  created_by: string
+  created_at: number
+  is_pinned: boolean
+}
+
 export interface LockEntry {
   path: string
   owner_user: string
@@ -168,6 +180,21 @@ export const api = {
     request<VersionEntry[]>(
       `/versions?vault_id=${encodeURIComponent(vaultId)}&path=${encodeURIComponent(path)}`
     ),
+  listCheckpoints: (vaultId: string, path: string) =>
+    request<CheckpointEntry[]>(
+      `/checkpoints?vault_id=${encodeURIComponent(vaultId)}&path=${encodeURIComponent(path)}`
+    ),
+  createCheckpoint: (body: { vault_id: string; path: string; version: number; name: string; note: string }) =>
+    request<CheckpointEntry>('/checkpoints', { method: 'POST', body: JSON.stringify(body) }),
+  setCheckpointPinned: (id: string, vaultId: string, pinned: boolean) =>
+    request<void>(`/checkpoints/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ vault_id: vaultId, pinned }),
+    }),
+  deleteCheckpoint: (id: string, vaultId: string) =>
+    request<void>(`/checkpoints/${encodeURIComponent(id)}?vault_id=${encodeURIComponent(vaultId)}`, {
+      method: 'DELETE',
+    }),
   listDeletionRequests: (vaultId: string) =>
     request<DeletionRequest[]>(`/files/deletion-requests?vault_id=${encodeURIComponent(vaultId)}`),
   requestDeletion: (vaultId: string, path: string, reason: string) =>

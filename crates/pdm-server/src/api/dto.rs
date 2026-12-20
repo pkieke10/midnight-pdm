@@ -78,6 +78,8 @@ pub struct SetPasswordReq {
 pub struct PathQuery {
     pub vault_id: String,
     pub path: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 #[derive(Serialize)]

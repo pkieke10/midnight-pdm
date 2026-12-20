@@ -97,6 +97,19 @@ impl Daemon {
             Ok(r) => r,
             Err(e) => return OperationResult::err(e.to_string()),
         };
+        let base = match self.state.get_file(rel.as_str()) {
+            Ok(Some(file))
+                if file.is_locked_by_me
+                    && file.lock_expires_at.is_some_and(|expires| expires > now()) =>
+            {
+                file
+            }
+            Ok(_) => return OperationResult::err("lock this file before restoring a version"),
+            Err(e) => return OperationResult::err(e.to_string()),
+        };
+        if !base.is_locked_by_me {
+            return OperationResult::err("lock this file before restoring a version");
+        }
         let Ok(version) = i64::try_from(version) else {
             return OperationResult::err("version number is out of range");
         };
@@ -104,7 +117,37 @@ impl Daemon {
             Ok(manifest) => manifest,
             Err(e) => return OperationResult::err(e.to_string()),
         };
-        self.restore_manifest(&rel, &manifest, version).await
+        let result = self.restore_manifest(&rel, &manifest, version).await;
+        if !result.ok {
+            return result;
+        }
+        let fs = self.fs_path(&rel);
+        let local_hash = match file_hash(&fs) {
+            Ok(hash) => hash,
+            Err(e) => return OperationResult::err(e.to_string()),
+        };
+        let metadata = match std::fs::metadata(&fs) {
+            Ok(metadata) => metadata,
+            Err(e) => return OperationResult::err(e.to_string()),
+        };
+        let mtime_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos() as i64)
+            .unwrap_or(0);
+        if let Err(e) = self.state.mark_restore_pending(
+            rel.as_str(),
+            base.synced_version,
+            base.synced_manifest.as_deref(),
+            &local_hash,
+            metadata.len() as i64,
+            mtime_ns,
+            base.local_hash.as_deref() != Some(local_hash.as_str()),
+        ) {
+            return OperationResult::err(e.to_string());
+        }
+        result
     }
 
     async fn restore_manifest(
@@ -240,16 +283,11 @@ impl Daemon {
             manifest.file_size as i64,
             mtime_ns,
         )?;
-        // The writer may still hold an active lock after committing; keep
-        // the file read-only on other devices until LOCK_RELEASED arrives.
-        let locked_elsewhere = existing.as_ref().is_some_and(|f| {
-            f.lock_expires_at.is_some_and(|exp| exp > now())
-                && f.locked_by_user.is_some()
-                && !f.is_locked_by_me
-        });
-        if locked_elsewhere {
-            enforce_readonly(&fs, true)?;
-        }
+        // A tracked file is editable only by the device holding its lease.
+        let held_here = existing
+            .as_ref()
+            .is_some_and(|f| f.is_locked_by_me && f.lock_expires_at.is_some_and(|exp| exp > now()));
+        enforce_readonly(&fs, !held_here)?;
         tracing::info!(path = %rel, version, "applied remote version");
         Ok(ManifestApplyOutcome::Applied)
     }
@@ -289,7 +327,8 @@ impl Daemon {
         Ok(())
     }
 
-    /// Commit all dirty local files; returns summary.
+    /// Reconcile selected local paths and pull server changes. Local edits
+    /// check in through Unlock & Sync, never through this command.
     pub async fn sync_now(&self, paths: Option<Vec<String>>) -> SyncSummaryDto {
         // A manual Sync Now is also a disk reconciliation. Filesystem
         // notifications (especially Windows rename/replace saves) can be
@@ -308,10 +347,20 @@ impl Daemon {
         let targets = paths.unwrap_or_default();
         for p in targets {
             match RelPath::new(&p) {
-                Ok(rel) => match self.commit_file(&rel).await {
-                    Ok(()) => summary.committed += 1,
-                    Err(e) => summary.errors.push(format!("{p}: {e}")),
-                },
+                Ok(rel) => {
+                    let deleted = !self.fs_path(&rel).is_file();
+                    self.on_path_changed(&rel, deleted, false).await;
+                    if let Some(file) = self.state.get_file(rel.as_str()).ok().flatten() {
+                        if file.sync_state == "ERROR" {
+                            summary.errors.push(format!(
+                                "{p}: {}",
+                                file.last_error
+                                    .as_deref()
+                                    .unwrap_or("local change needs attention")
+                            ));
+                        }
+                    }
+                }
                 Err(e) => summary.errors.push(format!("{p}: {e}")),
             }
         }
@@ -386,6 +435,9 @@ impl Daemon {
     /// while the daemon was down, commit untracked/changed files, then pull
     /// remote changes. Fixes stale listings after offline edits.
     pub async fn reconcile_vault(&self) -> Result<SyncSummaryDto> {
+        if let Err(e) = self.refresh_all_lock_states().await {
+            tracing::debug!("lock refresh failed during reconciliation: {e:#}");
+        }
         let mut summary = SyncSummaryDto::default();
         for f in self.state.list_files().unwrap_or_default() {
             let Ok(rel) = RelPath::new(&f.rel_path) else {
@@ -511,7 +563,15 @@ impl Daemon {
         for a in due {
             let ok = match a.action_type.as_str() {
                 "COMMIT_FILE" => match RelPath::new(&a.rel_path) {
-                    Ok(rel) => self.commit_file(&rel).await.is_ok(),
+                    Ok(rel) => {
+                        let locked = self
+                            .state
+                            .get_file(rel.as_str())
+                            .ok()
+                            .flatten()
+                            .is_some_and(|file| file.is_locked_by_me);
+                        !locked && self.commit_file(&rel).await.is_ok()
+                    }
                     Err(_) => false,
                 },
                 _ => false,
@@ -609,6 +669,16 @@ mod tests {
         let manifest = empty_manifest(&daemon, &rel);
         let edits = b"local edits";
         std::fs::write(&path, edits).unwrap();
+        daemon
+            .state
+            .set_lock_state(
+                rel.as_str(),
+                Some("tester"),
+                Some(&daemon.cfg.device_id),
+                Some(now() + 3600),
+                true,
+            )
+            .unwrap();
         daemon
             .state
             .set_local_modified(rel.as_str(), &blake3_hex(edits), edits.len() as i64, 0)

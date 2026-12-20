@@ -92,18 +92,20 @@ per-user API token. Set the bootstrap admin password at first run with
 
 ## How sync works
 
-1. `notify` watcher + ~1s per-path debounce; `~$*`, `*.tmp`, `.pdm-tmp*`,
-   `.git/` etc. are ignored.
-2. File is streamed through **FastCDC** (256KiB/1MiB/4MiB) → BLAKE3 per chunk
-   → zstd (passthrough when incompressible).
-3. `POST /chunks/missing` → upload only absent chunks →
-   `POST /manifests/commit` creates an immutable version.
-4. Daemons poll `/changes?since_seq=` (or SSE `/changes/stream`) and apply
-   remote versions atomically (tmp+rename, per-chunk + whole-file hash
-   verification). Local edits that conflict are preserved as
-   `name.conflict-<user>-<ts>.<ext>`.
-5. Locks are server leases (TTL + heartbeats + admin force-unlock); the
-   daemon enforces read-only (`chmod a-w` / `FILE_ATTRIBUTE_READONLY`).
+1. `notify` watcher + ~1s per-path debounce observes the local vault;
+   `~$*`, `*.tmp`, `.pdm-tmp*`, `.git/` etc. are ignored.
+2. Tracked files stay read-only until this device holds their server lease.
+   Saves made while locked remain local and are not published yet.
+3. **Unlock & Sync** checks in the saved bytes while the lease is still
+   active: stream through FastCDC (256KiB/1MiB/4MiB), hash with BLAKE3,
+   compress with zstd when useful, upload missing chunks, and commit one
+   immutable file version. A failed check-in retains the lock and local edit.
+4. After check-in, the lock is released. Daemons poll
+   `/changes?since_seq=` (or SSE `/changes/stream`) and apply remote versions
+   atomically with per-chunk and whole-file hash verification. Local conflicts
+   are preserved as `name.conflict-<user>-<ts>.<ext>`.
+5. Locks are server leases with TTL and heartbeats; administrators can
+   force-unlock when configured.
 
 ## Backups
 

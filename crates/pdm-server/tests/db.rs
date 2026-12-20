@@ -270,7 +270,7 @@ fn lock_release_heartbeat_force_and_sweep() {
 
     // Release only affects the owner's own lock.
     let released = db
-        .release_locks("v-1", &["a.txt".into(), "b.txt".into()], "u-bob")
+        .release_locks("v-1", &["a.txt".into(), "b.txt".into()], "u-bob", "dev-b")
         .unwrap();
     assert_eq!(released, vec!["b.txt".to_string()]);
     assert_eq!(db.get_locks("v-1", None).unwrap().len(), 1);

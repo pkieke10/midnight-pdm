@@ -57,6 +57,22 @@ pub async fn commit_manifest(
     validate_manifest(&manifest).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let vault_id = writable_vault(&state, &auth.0, &manifest.vault_id)?;
 
+    if !state
+        .db
+        .owns_active_lock(
+            &vault_id,
+            &manifest.rel_path,
+            &auth.0.id,
+            &manifest.device_id,
+        )
+        .map_err(err)?
+    {
+        return Err((
+            StatusCode::LOCKED,
+            "an active lock on this file and device is required to check in".into(),
+        ));
+    }
+
     // All referenced chunks must exist.
     let hashes: Vec<String> = manifest.chunks.iter().map(|c| c.hash.clone()).collect();
     let missing = if is_admin(&auth.0) {

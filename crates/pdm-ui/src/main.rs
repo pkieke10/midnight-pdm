@@ -1073,6 +1073,13 @@ impl PdmApp {
         self.dirty = true;
     }
 
+    fn appearance_changed(&mut self, light_mode: bool) {
+        if let Err(error) = config::save_light_mode(light_mode) {
+            self.status_msg = format!("Could not save appearance preference: {error}");
+            self.dirty = true;
+        }
+    }
+
     fn wiz_close(&mut self) {
         self.show_wizard = false;
         self.dirty = true;
@@ -1196,6 +1203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_file_log();
 
     let ui = MainWindow::new()?;
+    ui.set_light_mode(config::load_light_mode());
     let window = ui.as_weak().upgrade().expect("main window is alive");
     let app = Rc::new(RefCell::new(PdmApp::new(window)));
 
@@ -1252,6 +1260,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     wire!(on_do_setup, do_setup);
+    wire!(on_appearance_changed, appearance_changed, bool);
     wire!(on_wiz_close, wiz_close);
     wire!(on_wiz_browse, wiz_browse);
     {

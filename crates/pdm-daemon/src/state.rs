@@ -233,6 +233,43 @@ impl StateDb {
         Ok(())
     }
 
+    /// After an in-place historical restore, keep the server's current head as
+    /// the merge parent and represent the restored bytes as a local edit.
+    pub fn mark_restore_pending(
+        &self,
+        rel_path: &str,
+        base_version: i64,
+        base_manifest: Option<&str>,
+        local_hash: &str,
+        size: i64,
+        mtime_ns: i64,
+        changed: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO local_files (rel_path, synced_version, synced_manifest, local_hash, local_size, local_mtime_ns, sync_state, last_error)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)
+             ON CONFLICT(rel_path) DO UPDATE SET
+               synced_version=excluded.synced_version,
+               synced_manifest=excluded.synced_manifest,
+               local_hash=excluded.local_hash,
+               local_size=excluded.local_size,
+               local_mtime_ns=excluded.local_mtime_ns,
+               sync_state=excluded.sync_state,
+               last_error=NULL",
+            params![
+                rel_path,
+                base_version,
+                base_manifest,
+                local_hash,
+                size,
+                mtime_ns,
+                if changed { "LOCAL_MODIFIED" } else { "SYNCED" }
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn get_file(&self, rel_path: &str) -> Result<Option<LocalFile>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(

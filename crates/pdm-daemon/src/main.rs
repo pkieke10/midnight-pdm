@@ -87,6 +87,14 @@ async fn main() -> Result<()> {
 
     let daemon = Arc::new(Daemon::new(cfg.clone(), &state_dir, config_path.clone())?);
 
+    if cfg.is_configured() {
+        if let Err(e) = daemon.refresh_all_lock_states().await {
+            tracing::warn!(
+                "initial lock refresh failed; tracked files remain protected locally: {e:#}"
+            );
+        }
+    }
+
     // IPC server (blocking thread -> tokio handle bridge)
     let handle = tokio::runtime::Handle::current();
     ipc::spawn_ipc_server(daemon.clone(), handle.clone());

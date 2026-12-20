@@ -91,6 +91,29 @@ async fn call(
     token: Option<&str>,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, serde_json::Value) {
+    // Manifest commits are check-ins and now require the matching active
+    // device lease. Set up that prerequisite for these in-process API calls.
+    if method == Method::POST && uri == "/api/v1/manifests/commit" {
+        if let (Some(token), Some(manifest)) =
+            (token, body.as_ref().and_then(|body| body.get("manifest")))
+        {
+            if let (Some(vault), Some(path)) = (
+                manifest.get("vault_id").and_then(serde_json::Value::as_str),
+                manifest.get("rel_path").and_then(serde_json::Value::as_str),
+            ) {
+                if let Some(user) = app.db.user_by_token(&api::token_hash(token)).unwrap() {
+                    let device = manifest
+                        .get("device_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let vault_id = app.db.get_vault(vault).unwrap().unwrap().id;
+                    app.db
+                        .acquire_lock(&vault_id, path, &user.id, &user.username, device, 3600)
+                        .unwrap();
+                }
+            }
+        }
+    }
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = token {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -452,6 +475,51 @@ async fn chunk_hash_mismatch_rejected() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn manifest_check_in_requires_matching_active_device_lock() {
+    let app = test_app();
+    let admin = seed_admin(&app);
+    let content = b"lock-gated check-in";
+    let hash = put_chunk_raw(&app, &admin, content).await;
+    let manifest = sample_manifest("main", "locked.txt", content, &hash);
+    let request = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/manifests/commit")
+            .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"manifest": manifest}).to_string(),
+            ))
+            .unwrap()
+    };
+    let response = tower::ServiceExt::oneshot(app.router.clone(), request())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::LOCKED);
+
+    let vault_id = app.db.get_vault("main").unwrap().unwrap().id;
+    let user = app
+        .db
+        .user_by_token(&api::token_hash(&admin))
+        .unwrap()
+        .unwrap();
+    app.db
+        .acquire_lock(
+            &vault_id,
+            "locked.txt",
+            &user.id,
+            &user.username,
+            "other-device",
+            3600,
+        )
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(app.router.clone(), request())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::LOCKED);
 }
 
 #[tokio::test]
@@ -1039,9 +1107,9 @@ async fn changes_respect_since_and_limit() {
     .await;
     assert_eq!(s, StatusCode::OK);
     let arr = all.as_array().unwrap();
-    assert_eq!(arr.len(), 3);
+    assert_eq!(arr.len(), 6);
     let first_seq = arr[0]["seq"].as_i64().unwrap();
-    let last_seq = arr[2]["seq"].as_i64().unwrap();
+    let last_seq = arr[5]["seq"].as_i64().unwrap();
 
     let (s, limited) = call(
         &app,
@@ -1064,7 +1132,7 @@ async fn changes_respect_since_and_limit() {
     .await;
     assert_eq!(s, StatusCode::OK);
     let after = after.as_array().unwrap();
-    assert_eq!(after.len(), 2);
+    assert_eq!(after.len(), 5);
     assert_eq!(after.last().unwrap()["seq"].as_i64().unwrap(), last_seq);
 }
 
@@ -1088,7 +1156,7 @@ async fn delete_file_hides_from_default_listing() {
     let (s, _) = call(
         &app,
         Method::DELETE,
-        "/api/v1/files?vault_id=main&path=gone.txt",
+        "/api/v1/files?vault_id=main&path=gone.txt&device_id=dev-1",
         Some(&admin),
         None,
     )
@@ -1208,7 +1276,9 @@ async fn lock_heartbeat_list_and_readonly_release() {
         Method::POST,
         "/api/v1/locks/release",
         Some(rtok),
-        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"]})),
+        Some(
+            serde_json::json!({"vault_id":"main","paths":["hb.txt"],"device_id":"readonly-device"}),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
@@ -1217,7 +1287,7 @@ async fn lock_heartbeat_list_and_readonly_release() {
         Method::POST,
         "/api/v1/locks/heartbeat",
         Some(rtok),
-        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"]})),
+        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"],"device_id":"dev-a"})),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
@@ -1228,7 +1298,7 @@ async fn lock_heartbeat_list_and_readonly_release() {
         Method::POST,
         "/api/v1/locks/release",
         Some(&admin),
-        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"]})),
+        Some(serde_json::json!({"vault_id":"main","paths":["hb.txt"],"device_id":"dev-a"})),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
@@ -1877,6 +1947,15 @@ async fn admin_can_modify_and_revoke_an_existing_users_vault_permissions() {
         StatusCode::FORBIDDEN
     );
 
+    let vault_id = app.db.get_vault("main").unwrap().unwrap().id;
+    app.db
+        .release_locks(
+            &vault_id,
+            &["drawing.step".to_string()],
+            "admin-id",
+            "dev-1",
+        )
+        .unwrap();
     grant(&app, &admin, "member-id", "main", "editor", false).await;
     let new_content = b"new revision";
     let new_hash = pdm_core::hash::blake3_hex(new_content);
@@ -1888,7 +1967,7 @@ async fn admin_can_modify_and_revoke_an_existing_users_vault_permissions() {
         commit_sample(&app, member, "main", "drawing.step", new_content, &new_hash).await,
         StatusCode::OK
     );
-    let delete = "/api/v1/files?vault_id=main&path=drawing.step";
+    let delete = "/api/v1/files?vault_id=main&path=drawing.step&device_id=dev-1";
     let (status, _) = call(&app, Method::DELETE, delete, Some(member), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     grant(&app, &admin, "member-id", "main", "editor", true).await;

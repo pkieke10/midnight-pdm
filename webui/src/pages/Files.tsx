@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
-import { api, fetchBlob, fetchText, type FileEntry, type VersionEntry } from '../lib/api'
+import { api, fetchBlob, fetchText, type CheckpointEntry, type FileEntry, type VersionEntry } from '../lib/api'
 import { useVaultSelection, useChangeStream } from '../lib/hooks'
 import { useAuth } from '../lib/auth'
 import { fmtSize, fmtTime, shortId, splitPath } from '../lib/format'
@@ -87,6 +87,9 @@ export default function FilesPage() {
   const [previewText, setPreviewText] = useState<string | null>(null)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [historyFile, setHistoryFile] = useState<FileEntry | null>(null)
+  const [checkpointVersion, setCheckpointVersion] = useState<number | null>(null)
+  const [checkpointName, setCheckpointName] = useState('')
+  const [checkpointNote, setCheckpointNote] = useState('')
   const [deletionDialog, setDeletionDialog] = useState<{ vaultId: string; path: string | null } | null>(null)
 
   const searchRef = useRef<HTMLInputElement>(null)
@@ -104,6 +107,12 @@ export default function FilesPage() {
     enabled: effectiveVault != null && historyFile != null,
   })
 
+  const checkpointsQuery = useQuery({
+    queryKey: ['checkpoints', effectiveVault, historyFile?.rel_path],
+    queryFn: () => api.listCheckpoints(effectiveVault as string, historyFile!.rel_path),
+    enabled: effectiveVault != null && historyFile != null,
+  })
+
   // Close any open dialog when switching vaults.
   useEffect(() => {
     previewReq.current++
@@ -111,6 +120,9 @@ export default function FilesPage() {
     setPreviewText(null)
     setPreviewError(null)
     setHistoryFile(null)
+    setCheckpointVersion(null)
+    setCheckpointName('')
+    setCheckpointNote('')
     setDeletionDialog(null)
     setExpandedFolders(new Set(['']))
   }, [effectiveVault])
@@ -174,6 +186,49 @@ export default function FilesPage() {
   }, [filesQuery.data, search, sortKey, sortDir])
 
   const totalFiles = (filesQuery.data ?? []).length
+
+  const createCheckpoint = async () => {
+    if (!effectiveVault || !historyFile || checkpointVersion == null) return
+    try {
+      await api.createCheckpoint({
+        vault_id: effectiveVault,
+        path: historyFile.rel_path,
+        version: checkpointVersion,
+        name: checkpointName,
+        note: checkpointNote,
+      })
+      setCheckpointVersion(null)
+      setCheckpointName('')
+      setCheckpointNote('')
+      await checkpointsQuery.refetch()
+      toast.success('Checkpoint saved')
+    } catch (e) {
+      toast.error(`Could not save checkpoint: ${(e as Error).message}`)
+    }
+  }
+
+  const updateCheckpointPin = async (checkpoint: CheckpointEntry) => {
+    if (!effectiveVault) return
+    try {
+      await api.setCheckpointPinned(checkpoint.id, effectiveVault, !checkpoint.is_pinned)
+      await checkpointsQuery.refetch()
+      toast.success(checkpoint.is_pinned ? 'Checkpoint unpinned' : 'Checkpoint pinned')
+    } catch (e) {
+      toast.error(`Could not update checkpoint: ${(e as Error).message}`)
+    }
+  }
+
+  const removeCheckpoint = async (checkpoint: CheckpointEntry) => {
+    if (!effectiveVault) return
+    if (!window.confirm(`Remove checkpoint “${checkpoint.name}” for v${checkpoint.version}?`)) return
+    try {
+      await api.deleteCheckpoint(checkpoint.id, effectiveVault)
+      await checkpointsQuery.refetch()
+      toast.success('Checkpoint removed')
+    } catch (e) {
+      toast.error(`Could not remove checkpoint: ${(e as Error).message}`)
+    }
+  }
 
   const groups = useMemo(() => {
     const grouped = new Map<string, FileEntry[]>()
@@ -635,8 +690,8 @@ export default function FilesPage() {
                       <TableHead>Device</TableHead>
                       <TableHead className="w-40">Created</TableHead>
                       <TableHead>Comment</TableHead>
-                      <TableHead className="w-28 text-right">
-                        <span className="sr-only">Download</span>
+                      <TableHead className="w-52 text-right">
+                        <span className="sr-only">Version actions</span>
                       </TableHead>
                     </TableRow>
                   </TableHeader>
@@ -663,15 +718,28 @@ export default function FilesPage() {
                           {v.comment || '—'}
                         </TableCell>
                         <TableCell className="text-right">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => downloadFile(previewVault, historyFile!.rel_path, v.version)}
-                            aria-label={`Download v${v.version}`}
-                          >
-                            <Icon name="download" className="h-3.5 w-3.5" />
-                            Download
-                          </Button>
+                          <div className="flex justify-end gap-1.5">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setCheckpointVersion(v.version)
+                                setCheckpointName(`Checkpoint v${v.version}`)
+                                setCheckpointNote('')
+                              }}
+                            >
+                              Checkpoint
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => downloadFile(previewVault, historyFile!.rel_path, v.version)}
+                              aria-label={`Download v${v.version}`}
+                            >
+                              <Icon name="download" className="h-3.5 w-3.5" />
+                              Download
+                            </Button>
+                          </div>
                         </TableCell>
                       </TableRow>
                     ))}
@@ -686,11 +754,76 @@ export default function FilesPage() {
                 </Table>
               </div>
             )}
+            <section className="mt-5 rounded-lg border border-border/70 bg-surface/30 p-4">
+              <div className="mb-3 flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold">Named checkpoints</h3>
+                  <p className="mt-0.5 text-xs text-muted-foreground">Pinned checkpoints stay protected from future history cleanup.</p>
+                </div>
+                <span className="text-xs text-muted-foreground">{checkpointsQuery.data?.length ?? 0}</span>
+              </div>
+              {checkpointsQuery.isLoading ? (
+                <Skeleton className="h-9 w-full" />
+              ) : checkpointsQuery.error ? (
+                <div className="text-xs text-red-300">{(checkpointsQuery.error as Error).message}</div>
+              ) : (checkpointsQuery.data ?? []).length === 0 ? (
+                <div className="text-xs text-muted-foreground">No named checkpoints for this file.</div>
+              ) : (
+                <div className="space-y-2">
+                  {(checkpointsQuery.data ?? []).map((checkpoint) => (
+                    <div key={checkpoint.id} className="flex items-center gap-3 rounded-md border border-border/60 bg-background/40 px-3 py-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 text-xs font-medium">
+                          <span className="truncate">{checkpoint.name}</span>
+                          <span className="shrink-0 font-mono text-muted-foreground">v{checkpoint.version}</span>
+                          {checkpoint.is_pinned && <Badge variant="secondary">Pinned</Badge>}
+                        </div>
+                        <div className="truncate text-[11px] text-muted-foreground" title={checkpoint.note}>
+                          {checkpoint.note || `Created ${fmtTime(checkpoint.created_at)}`}
+                        </div>
+                      </div>
+                      <Button variant="outline" size="sm" onClick={() => updateCheckpointPin(checkpoint)}>
+                        {checkpoint.is_pinned ? 'Unpin' : 'Pin'}
+                      </Button>
+                      {!checkpoint.is_pinned && (
+                        <Button variant="ghost" size="sm" onClick={() => removeCheckpoint(checkpoint)}>
+                          Remove
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
           </ScrollArea>
           <DialogFooter className="pt-4">
             <Button variant="outline" onClick={() => setHistoryFile(null)}>
               Close
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={checkpointVersion !== null} onOpenChange={(open) => !open && setCheckpointVersion(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Save named checkpoint</DialogTitle>
+            <DialogDescription>
+              This names the exact immutable version {checkpointVersion == null ? '' : `v${checkpointVersion}`} of {historyFile?.rel_path}.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 px-6">
+            <label className="block space-y-1.5 text-sm">
+              <span className="text-muted-foreground">Name</span>
+              <Input maxLength={120} value={checkpointName} onChange={(e) => setCheckpointName(e.target.value)} autoFocus />
+            </label>
+            <label className="block space-y-1.5 text-sm">
+              <span className="text-muted-foreground">Note (optional)</span>
+              <Input maxLength={2000} value={checkpointNote} onChange={(e) => setCheckpointNote(e.target.value)} />
+            </label>
+          </div>
+          <DialogFooter className="pt-4">
+            <Button variant="outline" onClick={() => setCheckpointVersion(null)}>Cancel</Button>
+            <Button disabled={!checkpointName.trim()} onClick={createCheckpoint}>Save checkpoint</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

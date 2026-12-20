@@ -14,10 +14,12 @@ description: Common issues and where to look
 
 ## Stale file list (files shown but folder is empty)
 
-Edits made **while the daemon was down** aren't seen by Sync Now. Click
-**Refresh** in the bottom bar — it reconciles disk vs. tracked state and
-propagates missed deletes. If the vault is badly drifted, **Reset & Pull**
-wipes local files and re-downloads everything from the server.
+Edits made **while the daemon was down** aren't seen until a reconciliation.
+Click **Refresh** to reconcile disk vs. tracked state and pull server changes.
+To check in local edits, lock the file and choose **Unlock & Sync**. A file
+removed locally without a lock remains a local-only change until you lock and
+check it in. If the vault is badly drifted, **Reset & Pull** wipes local files
+and re-downloads everything from the server.
 
 ## Login/token doesn't persist
 

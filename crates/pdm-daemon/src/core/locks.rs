@@ -12,16 +12,80 @@ fn can_release_after_commit(commit_if_dirty: bool, commit_result: Result<()>) ->
 }
 
 impl Daemon {
+    /// Refresh every tracked file's lease and enforce checkout permissions in
+    /// one server request. If the server is unavailable, retain a still-valid
+    /// local lease but keep all other tracked files read-only.
+    pub(crate) async fn refresh_all_lock_states(&self) -> Result<()> {
+        let files = self.state.list_files()?;
+        let locks = self.client.locks_list(None).await;
+        let locks = match locks {
+            Ok(locks) => locks
+                .into_iter()
+                .map(|lock| (lock.path.clone(), lock))
+                .collect::<std::collections::HashMap<_, _>>(),
+            Err(error) => {
+                for file in files {
+                    let held_here = file.is_locked_by_me
+                        && file.lock_expires_at.is_some_and(|expires| expires > now());
+                    let _ = enforce_readonly(
+                        &self
+                            .cfg
+                            .vault_path
+                            .join(file.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                        file.synced_version > 0 && !held_here,
+                    );
+                }
+                return Err(error.into());
+            }
+        };
+        for file in files {
+            let fs = self
+                .cfg
+                .vault_path
+                .join(file.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(lock) = locks.get(&file.rel_path) {
+                let is_me = lock.owner_device == self.cfg.device_id;
+                self.state.set_lock_state(
+                    &file.rel_path,
+                    Some(&lock.owner_user),
+                    Some(&lock.owner_device),
+                    Some(lock.expires_at),
+                    is_me,
+                )?;
+                if !is_me {
+                    if !matches!(
+                        file.sync_state.as_str(),
+                        "LOCAL_MODIFIED" | "CONFLICT" | "ERROR"
+                    ) {
+                        self.state
+                            .set_sync_state(&file.rel_path, "LOCKED_OTHER", None)?;
+                    }
+                } else if file.sync_state == "LOCKED_OTHER" {
+                    self.state.set_sync_state(&file.rel_path, "SYNCED", None)?;
+                }
+                enforce_readonly(&fs, !is_me)?;
+            } else {
+                self.state
+                    .set_lock_state(&file.rel_path, None, None, None, false)?;
+                if file.sync_state == "LOCKED_OTHER" {
+                    self.state.set_sync_state(&file.rel_path, "SYNCED", None)?;
+                }
+                enforce_readonly(&fs, file.synced_version > 0)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn refresh_lock_state(&self, rel: &RelPath) -> Result<()> {
         let locks = self
             .client
             .locks_list(Some(&[rel.as_str().to_string()]))
             .await?;
         let fs = self.fs_path(rel);
-        let previous_state = self
-            .state
-            .get_file(rel.as_str())?
-            .map(|f| f.sync_state)
+        let previous = self.state.get_file(rel.as_str())?;
+        let previous_state = previous
+            .as_ref()
+            .map(|f| f.sync_state.as_str())
             .unwrap_or_default();
         if let Some(l) = locks.first() {
             let is_me = l.owner_device == self.cfg.device_id;
@@ -33,7 +97,7 @@ impl Daemon {
                 is_me,
             )?;
             enforce_readonly(&fs, !is_me)?;
-            if !is_me {
+            if !is_me && !matches!(previous_state, "LOCAL_MODIFIED" | "CONFLICT" | "ERROR") {
                 self.state
                     .set_sync_state(rel.as_str(), "LOCKED_OTHER", None)?;
             } else if previous_state == "LOCKED_OTHER" {
@@ -45,10 +109,10 @@ impl Daemon {
             if previous_state == "LOCKED_OTHER" {
                 self.state.set_sync_state(rel.as_str(), "SYNCED", None)?;
             }
-            // A released lock must make the local file writable again so
-            // later remote versions can replace it (notably on Windows,
-            // where replacing a read-only file fails).
-            enforce_readonly(&fs, false)?;
+            // Tracked files are writable only while this device holds the
+            // lease. New, untracked files remain writable until first check-in.
+            let tracked = previous.as_ref().is_some_and(|f| f.synced_version > 0);
+            enforce_readonly(&fs, tracked)?;
         }
         Ok(())
     }
@@ -167,7 +231,23 @@ impl Daemon {
         for p in paths {
             let commit_result = if commit_if_dirty {
                 match RelPath::new(p) {
-                    Ok(rel) => self.commit_file(&rel).await,
+                    Ok(rel) => {
+                        let fs = self.fs_path(&rel);
+                        if fs.is_file() {
+                            self.commit_file(&rel).await
+                        } else {
+                            async {
+                                let file = self.state.get_file(rel.as_str())?;
+                                if file.is_some_and(|file| file.synced_version > 0) {
+                                    self.client
+                                        .delete_file(rel.as_str(), &self.cfg.device_id)
+                                        .await?;
+                                }
+                                self.state.delete_file_row(rel.as_str())
+                            }
+                            .await
+                        }
+                    }
                     Err(e) => Err(e.into()),
                 }
             } else {
@@ -202,7 +282,11 @@ impl Daemon {
             };
         }
         let mut local_errors = commit_errors;
-        match self.client.locks_release(&releasable).await {
+        match self
+            .client
+            .locks_release(&releasable, &self.cfg.device_id)
+            .await
+        {
             Ok(resp) => {
                 let mut out = Vec::with_capacity(paths.len());
                 for r in resp.results {
@@ -214,16 +298,17 @@ impl Daemon {
                         {
                             tracing::warn!(path = %r.path, "failed to clear local lock state: {e}");
                         }
-                        // restore write access — we owned the lock
+                        // Check-in completed and the lease is gone. Require a
+                        // new lock before this local file can be edited again.
                         let fs = self
                             .cfg
                             .vault_path
                             .join(r.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                        if let Err(e) = set_writable(&fs, true) {
-                            tracing::warn!(path = %r.path, "failed to make unlocked file writable: {e}");
+                        if let Err(e) = enforce_readonly(&fs, true) {
+                            tracing::warn!(path = %r.path, "failed to make unlocked file read-only: {e}");
                             local_errors.insert(
                                 r.path.clone(),
-                                format!("lock released, but file permissions could not be restored: {e}"),
+                                format!("lock released, but file could not be made read-only: {e}"),
                             );
                         }
                     }
@@ -302,10 +387,12 @@ impl Daemon {
         if mine.is_empty() {
             return Ok(0);
         }
-        self.client
+        let refreshed = self
+            .client
             .locks_heartbeat(&mine, &self.cfg.device_id, self.cfg.lock_ttl_secs)
-            .await
-            .map_err(Into::into)
+            .await?;
+        self.refresh_all_lock_states().await?;
+        Ok(refreshed)
     }
 }
 

@@ -8,7 +8,7 @@ use pdm_core::manifest::Manifest;
 use serde::Deserialize;
 
 use super::dto::{ChangeDto, ChangesQuery, FileDto, ListFilesQuery, PathQuery, VersionDto};
-use super::{err, not_found, notify, readable_vault, vault_access, AppState, AuthUser};
+use super::{err, is_admin, not_found, notify, readable_vault, vault_access, AppState, AuthUser};
 
 pub async fn delete_file(
     State(state): State<AppState>,
@@ -24,6 +24,29 @@ pub async fn delete_file(
         ));
     }
     let vault_id = access.vault_id;
+    let active_locks = state
+        .db
+        .get_locks(&vault_id, Some(std::slice::from_ref(&q.path)))
+        .map_err(err)?;
+    let owns_lock = match q.device_id.as_deref() {
+        Some(device_id) => state
+            .db
+            .owns_active_lock(&vault_id, &q.path, &auth.0.id, device_id)
+            .map_err(err)?,
+        None => false,
+    };
+    if !active_locks.is_empty() && !owns_lock {
+        return Err((
+            StatusCode::LOCKED,
+            "another device holds the file lock".into(),
+        ));
+    }
+    if !is_admin(&auth.0) && !owns_lock {
+        return Err((
+            StatusCode::LOCKED,
+            "lock this file before deleting it".into(),
+        ));
+    }
     state.db.mark_deleted(&vault_id, &q.path).map_err(err)?;
     notify(&state, &vault_id);
     Ok(StatusCode::NO_CONTENT)

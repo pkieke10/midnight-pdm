@@ -5,12 +5,14 @@ description: Daily workflow, file states, locking, CLI & GUI reference
 
 ## Daily workflow
 
-1. Browse to your vault folder and edit files as usual. The daemon detects
-   saves (~1s debounce), chunks + hashes them, uploads only missing chunks,
-   and commits a new version automatically.
-2. Right-click → **PDM → Lock File(s)** to check out (others see it
-   read-only). **Unlock & Sync** checks back in.
-3. Or use `pdm-ui` for a dashboard of every file's state, `pdm-cli` for
+1. Lock the file before opening it for changes. A tracked file is read-only
+   while it is unlocked or locked by another device.
+2. Edit and save the local file while you hold the lock. The daemon records
+   the pending local change but does not publish it to teammates yet.
+3. Choose **Unlock & Sync** to upload and verify the new version, then release
+   the lock. If check-in fails, the daemon keeps the lock and local edit so
+   you can retry without losing work.
+4. Or use `pdm-ui` for a dashboard of every file's state, `pdm-cli` for
    scripting, or the **web UI** at `http://<server>:8443/ui`.
 
 ## File states
@@ -18,7 +20,7 @@ description: Daily workflow, file states, locking, CLI & GUI reference
 | State | Icon | Meaning |
 |---|---|---|
 | `SYNCED` | ✓ | Local file matches latest server version |
-| `LOCAL_MODIFIED` | ● | Edits not yet committed (auto-syncs, or queues offline) |
+| `LOCAL_MODIFIED` | ● | Local edits waiting for Unlock & Sync |
 | `SYNCING` | ↻ | Upload/download in progress |
 | `CONFLICT` | ⚠ | Remote change collided — your copy preserved as `name.conflict-<user>-<ts>.<ext>` |
 | `LOCKED_OTHER` | 🔒 | Someone else holds the lock; local file is read-only |
@@ -28,8 +30,8 @@ description: Daily workflow, file states, locking, CLI & GUI reference
 
 - Server-side **leases** with TTL (default 2h) refreshed by daemon
   heartbeats — crashed workstations never wedge files.
-- Locking makes *your* copy writable; a conflicting lock makes it read-only
-  (`chmod a-w` / `FILE_ATTRIBUTE_READONLY`).
+- Locking makes *your* tracked copy writable. Unlocked or conflicting tracked
+  files stay read-only (`chmod a-w` / `FILE_ATTRIBUTE_READONLY`).
 - `auto_lock_extensions` in `client.toml` auto-checks-out newly created files
   with matching extensions (e.g. `.sldprt`, `.sldasm`). Existing files are
   not auto-locked on edit or unlock; use Lock when you want to check one out.
@@ -44,11 +46,11 @@ description: Daily workflow, file states, locking, CLI & GUI reference
 - **Bottom bar:** Lock selected and Unlock & Sync act on every selected file;
   History is enabled for one selected file. **Refresh** and **Reset & Pull**
   are also available.
-- **Refresh** reconciles disk vs. tracked state — propagates deletes made
-  while the daemon was down and commits untracked files.
+- **Refresh** reconciles disk vs. tracked state and pulls server changes.
+  Local edits still need a lock and Unlock & Sync before check-in.
 - **Reset & Pull** deletes all local vault files and re-downloads the full
   server state (use Refresh first; Reset loses uncommitted local work).
-- History dialog offers per-version **Restore**.
+- History dialog offers per-version **Restore** while the file is locked.
 
 ## Web UI (`/ui`)
 
@@ -74,6 +76,12 @@ server administrators retain access to every vault. On upgrade, existing
 members get Editor access with direct deletion on their existing vaults.
 Existing read-only users get Viewer access. Changing a member's account role
 to Read only converts their Editor grants to Viewer and removes direct deletion.
+
+Revoking an account or vault grant blocks future server access and sync. It
+cannot remove files already downloaded to a workstation; administrators must
+handle any surviving local copies through their organization's device and
+data-handling process. The permissions dialog shows this limit before access
+is changed.
 
 Scripts can list grants with `GET /api/v1/admin/users/{user_id}/vaults`.
 Use `PUT /api/v1/admin/users/{user_id}/vaults/{vault_id}` with
@@ -112,9 +120,9 @@ pdm-cli lock <path> [<path>...]    # check out (vault-relative paths)
 pdm-cli unlock <path> [...]        # check in; commits dirty files first
 pdm-cli unlock --no-commit <path>  # release lock without committing
 pdm-cli force-unlock <path>        # admin: break someone else's lock
-pdm-cli sync [paths...]            # force sync now (default: all dirty)
+pdm-cli sync [paths...]            # pull/reconcile; check in edits with unlock
 pdm-cli history <path>             # version list
-pdm-cli restore <path> <version>   # write an old version back
+pdm-cli restore <path> <version>   # restore into a locked working copy
 pdm-cli socket                     # print the local IPC socket path
 ```
 
@@ -132,4 +140,12 @@ Never synced: `~$*`, `*.tmp`, `*.swp`, `*.bak`, `*.orig`, `*~`, `.pdm/**`,
 
 Every commit is an immutable, content-addressed snapshot. History is visible
 in `pdm-ui`, `pdm-cli history`, and the web UI; restore writes the chosen
-version back as a new head — history is never rewritten.
+version into the locked working copy. Unlock & Sync checks the restored bytes
+in as a new head — history is never rewritten.
+
+In web history, choose **Checkpoint** beside an exact version to save a
+shared named recovery point with an optional note. Pin a checkpoint to mark
+the version as retained; pinned checkpoints must be unpinned before removal.
+Checkpoints identify an existing version and do not copy file data. File
+version cleanup is not currently provided, so pinning records retention intent
+for future cleanup policy rather than changing today's history retention.

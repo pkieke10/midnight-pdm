@@ -1,5 +1,6 @@
-//! Client config (mirrors pdm-daemon `client.toml`).
+//! Client config (mirrors pdm-daemon `client.toml`) and desktop preferences.
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -91,6 +92,26 @@ pub(crate) fn save_cfg_to(path: &Path, c: &ClientCfg) -> anyhow::Result<()> {
 
 pub(crate) fn save_cfg(c: &ClientCfg) -> anyhow::Result<()> {
     save_cfg_to(&config_path(), c)
+}
+
+fn appearance_path() -> PathBuf {
+    config_path().with_file_name("appearance")
+}
+
+pub(crate) fn load_light_mode() -> bool {
+    std::fs::read_to_string(appearance_path()).is_ok_and(|value| value.trim() == "light")
+}
+
+pub(crate) fn save_light_mode(light_mode: bool) -> io::Result<()> {
+    let path = appearance_path();
+    let dir = path
+        .parent()
+        .expect("appearance file is in the config directory");
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(file, "{}", if light_mode { "light" } else { "dark" })?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]

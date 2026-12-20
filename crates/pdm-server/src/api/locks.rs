@@ -76,7 +76,12 @@ pub async fn release_locks(
     let vault_id = writable_vault(&state, &auth.0, &req.vault_id)?;
     let released: HashSet<String> = state
         .db
-        .release_locks(&vault_id, &req.paths, &auth.0.id)
+        .release_locks(
+            &vault_id,
+            &req.paths,
+            &auth.0.id,
+            req.device_id.as_deref().unwrap_or_default(),
+        )
         .map_err(err)?
         .into_iter()
         .collect();

@@ -229,6 +229,7 @@ mod tests {
 
 // ---------- submodules ----------
 pub(crate) mod auth;
+pub(crate) mod checkpoints;
 pub(crate) mod chunks;
 mod deletion_requests;
 pub(crate) mod dto;
@@ -310,6 +311,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/files/download", get(files::download_file))
         .route("/api/v1/files/preview", get(files::preview_file))
         .route("/api/v1/versions", get(files::file_versions))
+        .route(
+            "/api/v1/checkpoints",
+            get(checkpoints::list).post(checkpoints::create),
+        )
+        .route(
+            "/api/v1/checkpoints/{id}",
+            put(checkpoints::pin).delete(checkpoints::delete),
+        )
         .route("/api/v1/manifests", get(files::get_manifest))
         .route("/api/v1/changes", get(files::changes))
         .route("/api/v1/changes/stream", get(web::changes_stream))

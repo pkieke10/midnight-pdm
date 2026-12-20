@@ -189,12 +189,16 @@ impl ServerClient {
         Ok((r.version, r.manifest_hash))
     }
 
-    pub async fn delete_file(&self, path: &str) -> Result<(), ApiError> {
+    pub async fn delete_file(&self, path: &str, device_id: &str) -> Result<(), ApiError> {
         let resp = self
             .auth(
                 self.http
                     .delete(format!("{}/api/v1/files", self.base))
-                    .query(&[("vault_id", self.vault.as_str()), ("path", path)]),
+                    .query(&[
+                        ("vault_id", self.vault.as_str()),
+                        ("path", path),
+                        ("device_id", device_id),
+                    ]),
             )
             .send()
             .await?;
@@ -300,7 +304,11 @@ impl ServerClient {
         .await
     }
 
-    pub async fn locks_release(&self, paths: &[String]) -> Result<LockBatchResp, ApiError> {
+    pub async fn locks_release(
+        &self,
+        paths: &[String],
+        device_id: &str,
+    ) -> Result<LockBatchResp, ApiError> {
         self.check(
             self.auth(
                 self.http
@@ -309,6 +317,7 @@ impl ServerClient {
             .json(&serde_json::json!({
                 "vault_id": self.vault,
                 "paths": paths,
+                "device_id": device_id,
             }))
             .send()
             .await?,

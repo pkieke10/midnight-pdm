@@ -25,14 +25,25 @@ impl Daemon {
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(0);
         let size = meta.len() as i64;
+        let hash = file_hash(&fs)?;
 
         let existing = self.state.get_file(rel.as_str())?;
         // If another user holds an active lock -> do not commit over them.
         if let Some(f) = &existing {
             if let (Some(exp), Some(_)) = (f.lock_expires_at, &f.locked_by_user) {
                 if exp > now() && !f.is_locked_by_me {
-                    self.state
-                        .set_sync_state(rel.as_str(), "LOCKED_OTHER", None)?;
+                    if f.local_hash.as_deref() != Some(hash.as_str()) {
+                        self.state
+                            .set_local_modified(rel.as_str(), &hash, size, mtime_ns)?;
+                        self.state.set_sync_state(
+                            rel.as_str(),
+                            "CONFLICT",
+                            Some("local edit preserved; another device holds the lock"),
+                        )?;
+                    } else {
+                        self.state
+                            .set_sync_state(rel.as_str(), "LOCKED_OTHER", None)?;
+                    }
                     return Ok(());
                 }
             }
@@ -48,7 +59,6 @@ impl Daemon {
             }
         }
 
-        let hash = file_hash(&fs)?;
         if let Some(f) = &existing {
             if f.local_hash.as_deref() == Some(hash.as_str()) && f.sync_state == "SYNCED" {
                 return Ok(());
@@ -109,12 +119,14 @@ impl Daemon {
 
             self.state
                 .set_local_modified(rel.as_str(), &hash, size, mtime_ns)?;
-            return self.commit_file(rel).await;
+            return Ok(());
         }
 
         self.state
             .set_local_modified(rel.as_str(), &hash, size, mtime_ns)?;
-        self.commit_file(rel).await
+        // Saving a local file records it as pending. Check-in happens only
+        // from unlock, while the server lease is still held.
+        Ok(())
     }
 
     pub(crate) fn should_auto_lock(&self, rel: &RelPath) -> bool {
@@ -134,16 +146,24 @@ impl Daemon {
             // never tracked -> ignore
             return Ok(());
         }
-        // propagate delete unless locked by someone else
-        if let Some(f) = &existing {
-            if let (Some(exp), Some(_)) = (f.lock_expires_at, &f.locked_by_user) {
-                if exp > now() && !f.is_locked_by_me {
-                    return Ok(());
-                }
-            }
+        let file = existing.expect("checked above");
+        if file.synced_version == 0 {
+            self.state.delete_file_row(rel.as_str())?;
+            return Ok(());
         }
-        self.client.delete_file(rel.as_str()).await?;
-        self.state.delete_file_row(rel.as_str())?;
+
+        let owns_active_lock =
+            file.is_locked_by_me && file.lock_expires_at.is_some_and(|expires| expires > now());
+        if owns_active_lock {
+            self.state
+                .set_sync_state(rel.as_str(), "LOCAL_MODIFIED", None)?;
+        } else {
+            self.state.set_sync_state(
+                rel.as_str(),
+                "ERROR",
+                Some("local deletion is not shared; lock the file before deleting it"),
+            )?;
+        }
         Ok(())
     }
 
@@ -154,6 +174,11 @@ impl Daemon {
     /// pass 2 chunks/compresses each ~MiB chunk to a temp file, uploads, and
     /// only metadata is retained.
     pub async fn commit_file(&self, rel: &RelPath) -> Result<()> {
+        if !self.state.get_file(rel.as_str())?.is_some_and(|file| {
+            file.is_locked_by_me && file.lock_expires_at.is_some_and(|expires| expires > now())
+        }) {
+            anyhow::bail!("lock this file before checking it in");
+        }
         let fs = self.fs_path(rel);
         let file_size = std::fs::metadata(&fs)?.len();
 
