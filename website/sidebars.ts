@@ -11,7 +11,7 @@ const sidebars: SidebarsConfig = {
     },
     'usage',
     'storage-backups',
-    {type: 'category', label: 'Release notes', items: ['releases/v0.5.0']},
+    {type: 'category', label: 'Release notes', items: ['releases/v0.5.1', 'releases/v0.5.0']},
     {
       type: 'category',
       label: 'Project',
