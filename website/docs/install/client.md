@@ -81,9 +81,11 @@ pdm-cli status     # daemon + connection status
 pdm-cli files      # tracked files & sync/lock state
 ```
 
-On startup the daemon does an **initial scan**: every existing vault file is
-chunked, uploaded (deduplicated), and committed — or matched to an existing
-server version by content hash.
+On startup the daemon reconciles the local folder with tracked server files
+and pulls remote changes. Local edits are not checked in by the scan or by
+manual Sync. Lock the file, edit it, and choose **Unlock & Sync** to publish a
+new version. New files configured for auto-lock extensions are locked when
+created; they are still checked in on unlock.
 
 ## KDE Dolphin plugin (Linux/KDE)
 

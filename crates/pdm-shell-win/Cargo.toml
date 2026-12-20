@@ -2,7 +2,10 @@
 name = "pdm-shell-win"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/pkieke10/midnight-pdm"
+homepage = "https://pkieke10.github.io/midnight-pdm/"
 description = "Midnight PDM Windows Explorer shell extension (COM cdylib)"
 
 # Standalone crate: requires x86_64-pc-windows-msvc toolchain.

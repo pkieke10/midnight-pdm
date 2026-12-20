@@ -14,7 +14,7 @@ services:
       - pdm_backups:/mnt/backups/pdm
     environment:
       - PDM_CONFIG=/etc/pdm/server.toml
-      - PDM_ADMIN_TOKEN=${PDM_ADMIN_TOKEN:-change-me}
+      - PDM_ADMIN_TOKEN=${PDM_ADMIN_TOKEN:?Set PDM_ADMIN_TOKEN before starting the server}
       - RUST_LOG=info,pdm_server=debug
     configs:
       - source: server_cfg

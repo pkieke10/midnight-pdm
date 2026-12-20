@@ -15,9 +15,17 @@ Thumbs.db
 
 # Runtime data (never commit vaults/state)
 pdm-data/
+pdm-backups/
 *.pdm-tmp*
 
 # Docusaurus site
 website/node_modules/
 website/build/
 website/.docusaurus/
+
+# TypeScript incremental compiler state
+webui/*.tsbuildinfo
+
+# Release packaging output
+deploy/binaries/
+deploy/MidnightPDM-Setup-*.exe

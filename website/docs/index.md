@@ -6,8 +6,8 @@ description: What Midnight PDM is and how it fits together
 
 Midnight PDM is a self-hosted product data management system for CAD files
 (SolidWorks and friends) and general project files. It gives every workstation
-a live, server-authoritative copy of the vault — with automatic versioning,
-checkout locks, conflict handling, and deduplicated storage.
+a local copy of a shared vault with per-file locks, version history, conflict
+preservation, and deduplicated storage.
 
 ## Components
 
@@ -23,10 +23,11 @@ checkout locks, conflict handling, and deduplicated storage.
 
 ## How it works
 
-Files are chunked (FastCDC), hashed (BLAKE3) and compressed (zstd) before
-upload — identical chunks are stored once on the server. The daemon watches
-the vault folder, commits new versions automatically, applies remote changes,
-and enforces server-side locks by making conflicting files read-only.
+The workflow is lock → edit → unlock/check-in. Tracked files stay read-only
+unless the current device holds the server lock. Unlock checks in the local
+file as an immutable version; manual sync reconciles local state and pulls
+remote versions. Files are chunked (FastCDC), hashed (BLAKE3), and compressed
+(zstd) before upload, so identical chunks are stored once on the server.
 
 **Next:** [Getting started](/getting-started) →
 [Install the server](/install/server-ubuntu) →

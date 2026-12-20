@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a reproducible problem with Midnight PDM
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Do not include API tokens, private project data, or security vulnerabilities. See SECURITY.md for private reports.
+  - type: input
+    id: version
+    attributes:
+      label: Midnight PDM version
+      placeholder: e.g. 0.5.0
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system
+      placeholder: Linux distribution or Windows version
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the expected and actual results.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Remove tokens, usernames, and private paths before posting.
+    validations:
+      required: false

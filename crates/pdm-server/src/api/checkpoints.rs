@@ -145,7 +145,10 @@ pub(super) async fn delete(
     let vault_id = writable_vault(&state, &auth.0, &q.vault_id)?;
     match state.db.delete_checkpoint(&id, &vault_id).map_err(err)? {
         Some(false) => Ok(StatusCode::NO_CONTENT),
-        Some(true) => Err((StatusCode::CONFLICT, "unpin checkpoint before deleting it".into())),
+        Some(true) => Err((
+            StatusCode::CONFLICT,
+            "unpin checkpoint before deleting it".into(),
+        )),
         None => Err(not_found("checkpoint not found")),
     }
 }

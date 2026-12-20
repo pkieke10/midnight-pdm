@@ -8,7 +8,9 @@ const config: Config = {
   url: 'https://pkieke10.github.io',
   baseUrl: '/midnight-pdm/',
   onBrokenLinks: 'throw',
-  onBrokenMarkdownLinks: 'warn',
+  markdown: {
+    hooks: {onBrokenMarkdownLinks: 'warn'},
+  },
   i18n: {defaultLocale: 'en', locales: ['en']},
   presets: [
     [

@@ -17,6 +17,9 @@ source "$HOME/.cargo/env"
 rustc --version   # 1.89+ required for repository file locking
 ```
 
+For a source build, install Node.js 20 or newer and npm as well. They are
+needed to build the browser UI that is embedded in the server binary.
+
 `rusqlite` uses the `bundled` feature — no system SQLite/PostgreSQL dev
 packages needed.
 
@@ -25,6 +28,7 @@ packages needed.
 ```bash
 git clone https://github.com/pkieke10/midnight-pdm.git
 cd midnight-pdm
+(cd webui && npm ci && npm run build)
 cargo build --release -p pdm-server
 ```
 
@@ -134,7 +138,8 @@ sudo ufw allow 8443/tcp
 
 ```bash
 cd deploy
-PDM_ADMIN_TOKEN=<long-random> docker compose up -d
+export PDM_ADMIN_TOKEN="$(openssl rand -hex 32)"
+docker compose up -d
 ```
 
 Uses `deploy/Dockerfile.server` + `docker-compose.yml`; data persists in

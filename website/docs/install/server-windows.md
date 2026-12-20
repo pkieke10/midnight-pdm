@@ -54,6 +54,10 @@ gc_grace_hours = 24
 
 For disk-failure protection, set the backup destination to a dedicated folder on a separate drive. See the [storage and backup guide](../storage-backups.md).
 
+The server does not terminate TLS itself. Keep direct HTTP access on a
+trusted network or put the server behind a TLS reverse proxy before allowing
+connections from outside that network.
+
 Set `PDM_ADMIN_TOKEN` (and optionally `PDM_ADMIN_PASSWORD`) before first
 start.
 

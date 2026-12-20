@@ -5,7 +5,7 @@ description: Conventions for contributing to Midnight PDM
 
 ## Ground rules
 
-- **Rust 2021, stable toolchain.** `cargo fmt --all` before every commit;
+- **Rust 2021, Rust 1.89 or newer.** Run `cargo fmt --all` before committing;
   keep `cargo build --workspace` and `cargo test --workspace` warning-free.
 - **No new dependencies without reason.** Prefer what's already in
   `Cargo.toml`; if you must add one, pick a version ≥7 days old and avoid
@@ -39,9 +39,9 @@ description: Conventions for contributing to Midnight PDM
 
 - All SQL lives in `db.rs` — handlers in `api/*.rs` call it and map errors
   with the shared `err()` helper. No SQL in handlers.
-- Every mutating endpoint must: resolve `vault_id`, check role
-  (`readonly` is rejected for writes), write to `change_log` in the same
-  transaction as the mutation, and call `notify()` for SSE.
+- Mutating file endpoints must resolve `vault_id`, check access, and record
+  file-visible changes in the `change_log` transaction. Notify SSE listeners
+  after committing server-visible changes.
 - Auth on every route via the `AuthUser` extractor — never hand-roll token
   checks in handlers.
 - New SPA routes need a fallback entry in `api/web.rs` (extensionless →
@@ -86,7 +86,7 @@ description: Conventions for contributing to Midnight PDM
 
 ## Testing
 
-- `cargo test --workspace` must pass — integration tests in
+- `cargo test --workspace --locked` must pass — integration tests in
   `crates/pdm-server/tests/api.rs` spin up a real server+db; daemon tests
   cover state/commit paths. Add tests for new endpoints and pipeline
   branches, not for getters.

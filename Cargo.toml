@@ -13,7 +13,10 @@ exclude = ["crates/pdm-shell-win"]
 [workspace.package]
 version = "0.5.0"
 edition = "2021"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/pkieke10/midnight-pdm"
+homepage = "https://pkieke10.github.io/midnight-pdm/"
 
 [workspace.dependencies]
 pdm-core = { path = "crates/pdm-core" }

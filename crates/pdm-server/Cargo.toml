@@ -2,7 +2,10 @@
 name = "pdm-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Midnight PDM self-hosted server: REST API, locks, blobs, SQLite"
 
 [dependencies]

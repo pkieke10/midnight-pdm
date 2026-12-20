@@ -1,132 +1,152 @@
 # Midnight PDM
 
-Self-hosted **PDM (Product Data Management)** system for CAD files
-(SolidWorks `.sldprt`/`.sldasm`/`.slddrw`, `.step`, drawings, exports) and
-general project files — with **file locking (check-out/check-in)**,
-**content-defined delta sync**, **version history**, and **scheduled backups**.
+![Midnight PDM](assets/midnight-pdm.png)
 
-No SolidWorks plugin coupling: everything works through the filesystem,
-file-manager extensions, and a local background daemon.
+[![CI](https://github.com/pkieke10/midnight-pdm/actions/workflows/ci.yml/badge.svg)](https://github.com/pkieke10/midnight-pdm/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/pkieke10/midnight-pdm)](https://github.com/pkieke10/midnight-pdm/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-## Architecture
+Midnight PDM is a self-hosted file locking and versioning system for CAD and
+engineering teams. It works with ordinary files on disk and does not need a
+SolidWorks add-in.
 
+The open-source workflow is simple: **lock a file, edit it locally, then
+unlock it to check in the new version**. Teammates can sync the shared version
+from the server. Local changes are not published while the file is unlocked.
+
+## Features
+
+- Per-file checkout locks with server leases and local read-only protection.
+- Check-in on unlock, with server-side lock validation.
+- Immutable file history, restore, and named checkpoints.
+- Content-defined chunking, BLAKE3 verification, and deduplicated storage.
+- Linux and Windows client binaries, CLI, desktop app, and self-hosted server.
+- Browser-based administration and optional incremental server backups.
+- Linux KDE Dolphin actions. The Windows Explorer extension is experimental
+  and is not included in the standard build.
+
+Midnight PDM treats files as bytes. It does not parse CAD geometry, rewrite
+references, or require a CAD-specific plugin. macOS is not currently a tested
+platform.
+
+## How it works
+
+```text
+Desktop app / CLI ── local IPC ──> pdm-daemon ── HTTP(S) ──> pdm-server
+                                     │                         │
+                              local vault files           SQLite + blobs
 ```
-Explorer/Dolphin/pdm-ui ──IPC──> pdm-daemon ──HTTPS──> pdm-server
-   (context menus)      (local socket/pipe)   (REST + chunks + locks)
-```
 
-| Crate | Purpose |
-|---|---|
-| `pdm-core` | Vault paths, ignore rules, FastCDC chunking, BLAKE3, zstd, manifests, local CAS |
-| `pdm-ipc` | Length-prefixed JSON protocol over unix socket / Windows named pipe |
-| `pdm-server` | `axum` REST API: auth, lock leases, chunk/manifest endpoints, change log + SSE, SQLite, blob store, backup job |
-| `pdm-daemon` | Local service: fs watcher + debounce, sync engine, lock enforcer (read-only attrs), offline queue, IPC server |
-| `pdm-cli` | `pdm` command line: setup/status/files/lock/unlock/sync/history/restore |
-| `pdm-ui` | `Slint` desktop app: setup wizard, file statuses, lock/unlock, history & restore |
-| `pdm-shell-win` | Windows Explorer COM extension (`IExplorerCommand` + overlay) — *scaffold, needs Windows toolchain* |
-| `dolphin-plugin/` | KDE Dolphin `KAbstractFileItemActionPlugin` (KF6) — **builds on this machine** |
+The daemon watches the configured vault and applies remote versions. When a
+device holds a file lock, that local file is writable. On **Unlock & Sync**,
+the daemon chunks and hashes the saved file, uploads missing chunks, commits a
+new immutable version, and releases the lock. A failed check-in keeps the lock
+and local edit available for retry.
 
-## Quick start (Linux)
+See the [architecture guide](website/docs/about/architecture.md) for more
+detail.
+
+## Quick start
+
+### 1. Start a server
+
+For a local development server:
 
 ```bash
-# 0. Build + install binaries to ~/.local/bin and register the app-menu entry
+cd webui && npm ci && npm run build
+cd ..
+export PDM_ADMIN_TOKEN="$(openssl rand -hex 32)"
+cargo run -p pdm-server -- --config deploy/server.dev.toml
+```
+
+For a persistent self-hosted server, follow the
+[Ubuntu](website/docs/install/server-ubuntu.md) or
+[Windows](website/docs/install/server-windows.md) guide. The server's web UI
+is available at `http://<server>:8443/ui`. Use the value of
+`PDM_ADMIN_TOKEN` as the bootstrap administrator token during first-run setup.
+
+### 2. Create an account and vault
+
+Sign in to the web UI as the bootstrap administrator. Create a vault and a
+member account, then copy the member's API token. Keep tokens private.
+
+### 3. Install and configure a client
+
+On Linux, install from a source checkout:
+
+```bash
 ./install.sh
-
-# 1. Server (dev config keeps data in ./pdm-data)
-cargo build --release -p pdm-server
-PDM_ADMIN_TOKEN=secret ./target/release/pdm-server --config deploy/server.dev.toml
-
-# 2. Client setup — launch 'Midnight PDM' from your app menu; the wizard
-#    signs you in (username+password or API token), lists the server's
-#    vaults to pick from (or create a new one), and asks for the local
-#    folder. Saving auto-restarts pdm-daemon.
 pdm-ui
+```
 
-# 3. Run daemon (or install deploy/pdm-daemon.service as a systemd user unit)
-pdm-daemon &
+The setup wizard connects to the server, selects a vault, and configures the
+local vault folder. You can also configure it with the CLI:
 
-# 4. Use it
-pdm-cli status && pdm-cli files
+```bash
+pdm-cli setup \
+  --server https://pdm.example.com \
+  --token <your-api-token> \
+  --username alice \
+  --vault /home/alice/CAD-Vault \
+  --vault-id <vault-id>
+```
+
+For Windows installers and service setup, see the
+[client installation guide](website/docs/install/client.md).
+
+### 4. Lock, edit, and check in
+
+```bash
 pdm-cli lock Parts/Bracket.sldprt
-pdm-cli unlock Parts/Bracket.sldprt   # commits changes first
-pdm-ui                                 # GUI
+# Edit and save the file while the lock is held.
+pdm-cli unlock Parts/Bracket.sldprt
+pdm-cli status
 ```
 
-Create extra users (admin token required):
+The desktop app provides the same Lock and **Unlock & Sync** actions. See the
+[daily workflow](website/docs/usage.md) for sync states, history, and recovery.
+
+## Build from source
+
+Requirements: stable Rust, Node.js 20 or newer for the embedded web UI, and
+the native libraries required by Slint on your Linux distribution. See
+[contributing](CONTRIBUTING.md) for platform packages and full checks.
 
 ```bash
-curl -X POST http://127.0.0.1:8443/api/v1/admin/users \
-  -H "Authorization: Bearer <admin-token>" -H 'content-type: application/json' \
-  -d '{"username":"alice","role":"member","password":"alice-password"}'
-# returns { "token": "..." } once — the API token for daemon/CLI setup
+cd webui && npm ci && npm run build
+cd ..
+cargo build --workspace --locked
 ```
 
-### Web admin UI
+`pdm-shell-win` is intentionally excluded from the Cargo workspace; it needs
+the Windows MSVC target and remains experimental.
 
-Open **`http://<server>:8443/`** in a browser — a built-in admin panel lets you:
+## Documentation
 
-- **Sign in** with username + password (or an API token).
-- **Vaults**: list every vault on the server (the source of truth), create new
-  ones, and copy the vault ID + a ready-made client config snippet.
-- **Users** (admin): create users with username/password/role; the API token
-  is shown once at creation.
-- **Locks**: view active locks per vault and force-unlock (admin).
-- **Storage & Backups** (admin): view disk and vault usage, create or verify snapshots, and preview garbage collection.
-- **Account**: set or change your password (min 8 chars, argon2-hashed).
+- [Getting started](website/docs/getting-started.md)
+- [Server installation](website/docs/install/server-ubuntu.md)
+- [Client installation](website/docs/install/client.md)
+- [Daily usage](website/docs/usage.md)
+- [Storage and backups](website/docs/storage-backups.md)
+- [Troubleshooting](website/docs/troubleshooting.md)
 
-Password logins issue 30-day session tokens; daemon/CLI keep using the
-per-user API token. Set the bootstrap admin password at first run with
-`PDM_ADMIN_PASSWORD`, or any user can set theirs via `POST /api/v1/auth/set_password`.
+## Contributing and support
 
-### Sharing a vault with your team
+Bug reports, documentation fixes, and code contributions are welcome. Start
+with [CONTRIBUTING.md](CONTRIBUTING.md), review the
+[code of conduct](CODE_OF_CONDUCT.md), or open an issue for help.
 
-1. Admin creates the vault (web UI or `POST /api/v1/vaults`) — e.g. `engineering`.
-2. Admin creates each member (web UI Users tab, or the curl above) and hands
-   them their **API token** (shown once) — or they set a password and use the
-   web UI.
-3. Each member runs `pdm-cli setup --server https://pdm.internal:8443
-   --token <their-token> --username <name> --vault /path/to/local/folder
-   --vault-id engineering` (the vault ID is shown in the web UI vault list).
-4. `pdm-daemon` syncs that local folder to the shared server-side vault.
-   Locks, versions, and conflict handling are identical for everyone.
+Please report security vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
-## How sync works
+## Security note
 
-1. `notify` watcher + ~1s per-path debounce observes the local vault;
-   `~$*`, `*.tmp`, `.pdm-tmp*`, `.git/` etc. are ignored.
-2. Tracked files stay read-only until this device holds their server lease.
-   Saves made while locked remain local and are not published yet.
-3. **Unlock & Sync** checks in the saved bytes while the lease is still
-   active: stream through FastCDC (256KiB/1MiB/4MiB), hash with BLAKE3,
-   compress with zstd when useful, upload missing chunks, and commit one
-   immutable file version. A failed check-in retains the lock and local edit.
-4. After check-in, the lock is released. Daemons poll
-   `/changes?since_seq=` (or SSE `/changes/stream`) and apply remote versions
-   atomically with per-chunk and whole-file hash verification. Local conflicts
-   are preserved as `name.conflict-<user>-<ts>.<ext>`.
-5. Locks are server leases with TTL and heartbeats; administrators can
-   force-unlock when configured.
+The bundled server does not terminate TLS itself. For deployments outside a
+trusted private network, put it behind a TLS reverse proxy and use a strong
+bootstrap token. See the server installation guide before exposing it to the
+internet.
 
-## Backups
+## License
 
-Configure `[backup]` in `server.toml` and give the server write access to a dedicated backup location, preferably a separately mounted drive. Incremental snapshots share independently copied chunks and manifests and keep a consistent SQLite database per snapshot. The server CLI supports creation, listing, verification, restoration to a new directory, and garbage collection. Existing full-copy backups remain available.
-
-Read the [storage and backup guide](website/docs/storage-backups.md) for configuration, recovery procedures, legacy backups, and storage metrics. See the [v0.5.0 upgrade notes](website/docs/releases/v0.5.0.md) for the first incremental backup after an upgrade.
-
-## Deploy
-
-- `deploy/server.toml` — server config (SQLite, local blobs, lock TTLs, backup schedule and storage warnings)
-- `deploy/client.toml` — client config template
-- `deploy/docker-compose.yml` + `deploy/Dockerfile.server`
-- `deploy/pdm-daemon.service` — systemd **user** unit
-
-## Dolphin plugin
-
-```bash
-cd dolphin-plugin && cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
-cmake --build build
-sudo cmake --install build   # installs to kf6/kfileitemaction
-```
-
-Right-click files inside the configured vault → *PDM: Lock / Unlock & Sync /
-Sync Now / Open in Midnight PDM*.
+Midnight PDM is dual-licensed under either the MIT License or the Apache
+License, Version 2.0, at your option. See [LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE](LICENSE-APACHE).
