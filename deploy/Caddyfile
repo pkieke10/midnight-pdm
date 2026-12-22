@@ -1,0 +1,4 @@
+{$PDM_HOST} {
+    tls internal
+    reverse_proxy pdm-server:8443
+}

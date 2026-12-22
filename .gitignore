@@ -16,6 +16,8 @@ Thumbs.db
 # Runtime data (never commit vaults/state)
 pdm-data/
 pdm-backups/
+deploy/.env
+deploy/pdm-root.crt
 *.pdm-tmp*
 
 # Docusaurus site

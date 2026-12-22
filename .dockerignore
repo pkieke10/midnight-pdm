@@ -7,3 +7,17 @@ website/build
 website/.docusaurus
 pdm-data
 pdm-backups
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.pem
+**/*.key
+**/*.crt
+**/pdm-data
+**/pdm-backups
+**/backup-repository
+**/.aws
+**/.codex
+**/.agents

@@ -7,7 +7,7 @@ const sidebars: SidebarsConfig = {
     {
       type: 'category',
       label: 'Installation',
-      items: ['install/server-ubuntu', 'install/server-windows', 'install/client'],
+      items: ['install/server-ubuntu', 'install/server-windows', 'install/server-docker', 'install/client'],
     },
     'usage',
     'storage-backups',
